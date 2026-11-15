@@ -18,8 +18,10 @@ import re
 import time
 import itertools
 import threading
+from logging.handlers import RotatingFileHandler
 
 import bookmarks
+from mcp_tool_log import BRIDGE_LOG
 
 
 # Configure logging
@@ -28,6 +30,25 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger('MCP_PIPE')
+# Child stderr lines (already formatted log lines) go to the bridge log file verbatim via this logger.
+child_log = logging.getLogger('CHILD')
+child_log.propagate = False
+child_log.addHandler(logging.NullHandler())
+LOG_FMT = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+
+
+class _FileFmt(logging.Formatter):
+    def format(self, record):
+        return record.getMessage() if record.name == 'CHILD' else super().format(record)
+
+
+def log_to_file(path: str = BRIDGE_LOG) -> None:
+    """Also log the pipe and its children to a size-capped file in /tmp (tmpfs), read by the bridge_logs tool."""
+    h = RotatingFileHandler(path, maxBytes=512 * 1024, backupCount=1, encoding='utf-8')
+    h.setFormatter(_FileFmt(LOG_FMT))
+    logging.getLogger().addHandler(h)
+    child_log.addHandler(h)
+    child_log.setLevel(logging.INFO)
 
 # Reconnection settings
 INITIAL_BACKOFF = 1  # Initial wait time in seconds
@@ -85,7 +106,7 @@ async def connect_to_server(uri, target, state):
             process_holder = {"proc": None}
             _CHILDREN[target] = process_holder
             # Cache Xiaozhi initialize so in-place respawn after deadline can re-handshake
-            session_state = {"init_message": None, "initialized": False}
+            session_state = {"init_message": None, "initialized": False, "ready": asyncio.Event(), "closed": False}
             restart_lock = asyncio.Lock()
 
             def spawn_child(replay_session: bool = False):
@@ -99,6 +120,9 @@ async def connect_to_server(uri, target, state):
                     bufsize=1,
                     env=env,
                 )
+                if session_state["closed"]:  # a respawn thread outlived its connection: don't leak the child
+                    proc.kill()
+                    raise RuntimeError(f"[{target}] connection closed during respawn")
                 logger.info(f"[{target}] Started server process: {' '.join(cmd)}")
                 # Replay BEFORE publishing to process_holder so the async stdout
                 # reader cannot race with initialize drain.
@@ -132,17 +156,27 @@ async def connect_to_server(uri, target, state):
                 return proc
 
             spawn_child(replay_session=False)
+            session_state["ready"].set()
 
-            await asyncio.gather(
-                pipe_websocket_to_process(
-                    websocket, process_holder, target, pending_calls, session_state
-                ),
-                pipe_process_to_websocket(websocket, process_holder, target, pending_calls),
-                pipe_process_stderr_to_terminal(process_holder, target),
-                watch_tool_deadlines(
-                    websocket, process_holder, target, pending_calls, spawn_child, restart_lock
-                ),
-            )
+            # The four pipes live and die together: when one ends or fails, cancel the rest (a bare gather left
+            # the old deadline watcher respawning children after the socket had closed).
+            tasks = [asyncio.create_task(c) for c in (
+                pipe_websocket_to_process(websocket, process_holder, target, pending_calls, session_state),
+                pipe_process_to_websocket(websocket, process_holder, target, pending_calls, session_state),
+                pipe_process_stderr_to_terminal(process_holder, target, session_state),
+                watch_tool_deadlines(websocket, process_holder, target, pending_calls, spawn_child, restart_lock, session_state),
+            )]
+            try:
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                session_state["closed"] = True
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            for t in done:
+                if not t.cancelled() and t.exception() is not None:
+                    raise t.exception()
+            raise RuntimeError(f"[{target}] pipe ended: {', '.join(t.get_coro().__name__ for t in done)}")
     except websockets.exceptions.ConnectionClosed as e:
         logger.error(f"[{target}] WebSocket connection closed: {e}")
         raise
@@ -150,6 +184,8 @@ async def connect_to_server(uri, target, state):
         logger.error(f"[{target}] Connection error: {e}")
         raise
     finally:
+        if "session_state" in locals():
+            session_state["closed"] = True
         if _CHILDREN.get(target) is locals().get("process_holder"):
             _CHILDREN.pop(target, None)
         try:
@@ -193,8 +229,23 @@ def _start_line_reader(stream, loop, out_queue, label):
     return t
 
 
-async def watch_tool_deadlines(websocket, process_holder, target, pending_calls, spawn_child, restart_lock):
-    """Fail loudly if any tools/call exceeds TOOL_DEADLINE_S; restart child in place (keep WS)."""
+async def send_or_log(websocket, payload: str, target: str, what: str) -> bool:
+    """Send one frame; a closed socket is logged once and reported as False, never raised (no cascade)."""
+    try:
+        await websocket.send(payload)
+        return True
+    except websockets.exceptions.ConnectionClosed as e:
+        logger.warning(f"[{target}] Xiaozhi connection already closed; dropped {what}: {e}")
+        return False
+
+
+def rpc_error(cid, message: str) -> str:
+    return json.dumps({"jsonrpc": "2.0", "id": cid, "error": {"code": -32000, "message": message}}, ensure_ascii=False)
+
+
+async def watch_tool_deadlines(websocket, process_holder, target, pending_calls, spawn_child, restart_lock, session_state):
+    """Fail loudly if any tools/call exceeds TOOL_DEADLINE_S; restart child in place (keep WS). While the child
+    restarts, session_state["ready"] is clear and new calls wait for it (pipe_websocket_to_process)."""
     try:
         while True:
             await asyncio.sleep(0.2)
@@ -219,29 +270,25 @@ async def watch_tool_deadlines(websocket, process_holder, target, pending_calls,
                 ]
                 if not overdue:
                     continue
+                session_state["ready"].clear()
+                sent_ok = True
                 for cid, tool, started in overdue:
                     pending_calls.pop(cid, None)
                     elapsed_ms = (now - started) * 1000
-                    err = {
-                        "jsonrpc": "2.0",
-                        "id": cid,
-                        "error": {
-                            "code": -32000,
-                            "message": (
-                                f"tool {tool!r} exceeded {TOOL_DEADLINE_S:.0f}s hard deadline "
-                                f"(elapsed_ms={elapsed_ms:.0f})"
-                            ),
-                        },
-                    }
-                    payload = json.dumps(err, ensure_ascii=False)
                     logger.error(
                         f"[{target}] tools/call DEADLINE tool={tool} id={cid} "
                         f"elapsed_ms={elapsed_ms:.0f} limit_s={TOOL_DEADLINE_S:.0f}"
                     )
-                    try:
-                        await websocket.send(payload)
-                    except Exception as e:
-                        logger.error(f"[{target}] failed to send deadline error: {e}")
+                    msg = f"tool {tool!r} exceeded {TOOL_DEADLINE_S:.0f}s hard deadline (elapsed_ms={elapsed_ms:.0f})"
+                    sent_ok = await send_or_log(websocket, rpc_error(cid, msg), target, f"deadline error id={cid}") and sent_ok
+                # Calls already written to the hung child die with it: answer them now instead of a second deadline.
+                for cid, (tool, started) in list(pending_calls.items()):
+                    pending_calls.pop(cid, None)
+                    logger.error(f"[{target}] tools/call CUT tool={tool} id={cid} (child restarted)")
+                    msg = f"tool {tool!r} was cut off because the tool server restarted; ask again"
+                    sent_ok = await send_or_log(websocket, rpc_error(cid, msg), target, f"restart error id={cid}") and sent_ok
+                if not sent_ok:
+                    return  # socket gone: end this connection's pipes; the reconnect starts a fresh child
                 # Kill hung child and respawn off the event loop (replay uses blocking readline).
                 # Keep the WebSocket so Xiaozhi does not 4004/reconnect.
                 def _kill_and_respawn():
@@ -263,6 +310,7 @@ async def watch_tool_deadlines(websocket, process_holder, target, pending_calls,
                 except Exception as e:
                     logger.error(f"[{target}] Failed to respawn after deadline: {e}")
                     raise
+                session_state["ready"].set()
     except asyncio.CancelledError:
         raise
     except Exception as e:
@@ -297,14 +345,21 @@ async def pipe_websocket_to_process(websocket, process_holder, target, pending_c
             if isinstance(msg, dict) and msg.get("method") == "tools/call" and target == MORE_HOST and msg["params"].get("name") in bookmarks.PIPE_TOOLS:
                 asyncio.create_task(bookmark_call(websocket, msg))
                 continue
-            if isinstance(msg, dict) and msg.get("method") == "tools/call":
+            is_call = isinstance(msg, dict) and msg.get("method") == "tools/call"
+            arrived = time.monotonic()
+            if is_call:
                 tool = msg["params"]["name"]
-                pending_calls[msg["id"]] = (tool, time.monotonic())
                 logger.info(f"[{target}] tools/call start tool={tool} id={msg['id']}")
-            # Write one NDJSON line; no retry: fail loudly if child is gone
-            proc = process_holder.get("proc")
-            if proc is None or proc.stdin is None or proc.poll() is not None:
-                raise RuntimeError(f"[{target}] child process not available for stdin write")
+            # The child may be restarting after a deadline: wait for it (bounded by the deadline), never drop the WS.
+            proc = await child_ready(process_holder, session_state, TOOL_DEADLINE_S - 1)
+            if proc is None:
+                waited = time.monotonic() - arrived
+                logger.error(f"[{target}] child not ready after {waited:.1f}s; refused {msg.get('method') if isinstance(msg, dict) else '?'} id={msg.get('id') if isinstance(msg, dict) else None}")
+                if isinstance(msg, dict) and msg.get("id") is not None:
+                    await send_or_log(websocket, rpc_error(msg["id"], "Stack-chan's tools are restarting; try again in a few seconds"), target, "not-ready error")
+                continue
+            if is_call:
+                pending_calls[msg["id"]] = (tool, arrived)
             proc.stdin.write(message + "\n")
             proc.stdin.flush()
     except Exception as e:
@@ -317,6 +372,29 @@ async def pipe_websocket_to_process(websocket, process_holder, target, pending_c
                 proc.stdin.close()
             except Exception:
                 pass
+
+
+async def respawned(process_holder, attached, session_state) -> bool:
+    """After a child's EOF: True once a new child is published; False after 5 s with no restart in progress."""
+    quiet = 0.0
+    while process_holder.get("proc") is attached:
+        await asyncio.sleep(0.1)
+        quiet = 0.0 if not session_state["ready"].is_set() else quiet + 0.1
+        if quiet >= 5:
+            return False
+    return True
+
+
+async def child_ready(process_holder, session_state, limit: float):
+    """The live child once no restart is in progress, or None after `limit` seconds."""
+    end = time.monotonic() + limit
+    while True:
+        proc = process_holder.get("proc")
+        if session_state["ready"].is_set() and proc is not None and proc.stdin is not None and proc.poll() is None:
+            return proc
+        if time.monotonic() >= end:
+            return None
+        await asyncio.sleep(0.05)
 
 
 _PYD_MSG = {"int_parsing": "must be a number", "float_parsing": "must be a number", "int_from_float": "must be a whole number",
@@ -538,10 +616,10 @@ async def bookmark_call(websocket, msg: dict) -> None:
     if not err:
         payload = cap_reply(payload, name)
     logger.info(f"[{MORE_HOST}] {name} args={json.dumps(args, ensure_ascii=False)} isError={err} ms={(time.monotonic() - t0) * 1000:.0f}")
-    await websocket.send(payload)
+    await send_or_log(websocket, payload, MORE_HOST, f"{name} reply")
 
 
-async def pipe_process_to_websocket(websocket, process_holder, target, pending_calls):
+async def pipe_process_to_websocket(websocket, process_holder, target, pending_calls, session_state):
     """Read process stdout via a dedicated thread; forward lines to WebSocket."""
     loop = asyncio.get_running_loop()
     try:
@@ -560,12 +638,8 @@ async def pipe_process_to_websocket(websocket, process_holder, target, pending_c
                     # EOF on this child
                     if process_holder.get("proc") is attached:
                         logger.info(f"[{target}] Process has ended output")
-                        # Wait briefly for respawn (deadline path) instead of killing the WS
-                        for _ in range(50):
-                            await asyncio.sleep(0.1)
-                            if process_holder.get("proc") is not attached:
-                                break
-                        else:
+                        # Wait for the respawn (deadline path) instead of killing the WS
+                        if not await respawned(process_holder, attached, session_state):
                             break
                     break
                 data = line
@@ -604,10 +678,15 @@ async def pipe_process_to_websocket(websocket, process_holder, target, pending_c
                 if isinstance(resp, dict) and resp.get("id") in pending_calls:
                     tool, started = pending_calls.pop(resp["id"])
                     is_error = "error" in resp or bool((resp.get("result") or {}).get("isError"))
+                    why = ""
+                    if is_error:
+                        why = (resp.get("error") or {}).get("message") or " ".join(
+                            c.get("text", "") for c in (resp.get("result") or {}).get("content") or [] if isinstance(c, dict))
+                        why = " why=" + re.sub(r"\s+", " ", why).strip()[:160]
                     logger.info(
                         f"[{target}] tools/call done tool={tool} id={resp['id']} "
                         f"duration_ms={(time.monotonic() - started) * 1000:.0f} "
-                        f"bytes={len(payload.encode('utf-8'))} isError={is_error}"
+                        f"bytes={len(payload.encode('utf-8'))} isError={is_error}{why}"
                     )
             if process_holder.get("proc") is attached and (attached.poll() is not None):
                 # Child died and was not respawned — end pipe (triggers WS reconnect)
@@ -617,7 +696,7 @@ async def pipe_process_to_websocket(websocket, process_holder, target, pending_c
         raise
 
 
-async def pipe_process_stderr_to_terminal(process_holder, target):
+async def pipe_process_stderr_to_terminal(process_holder, target, session_state):
     """Read process stderr via a dedicated thread; print to terminal."""
     loop = asyncio.get_running_loop()
     try:
@@ -634,15 +713,12 @@ async def pipe_process_stderr_to_terminal(process_holder, target):
                 if line is None:
                     if process_holder.get("proc") is attached:
                         logger.info(f"[{target}] Process has ended stderr output")
-                        for _ in range(50):
-                            await asyncio.sleep(0.1)
-                            if process_holder.get("proc") is not attached:
-                                break
-                        else:
+                        if not await respawned(process_holder, attached, session_state):
                             break
                     break
                 sys.stderr.write(line)
                 sys.stderr.flush()
+                child_log.info(line.rstrip("\n"))
             if process_holder.get("proc") is attached and (attached.poll() is not None):
                 break
     except Exception as e:
@@ -678,6 +754,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, signal_handler)
     
     # Get token from environment variable or command line arguments
+    log_to_file()
     endpoint_url = os.environ.get('MCP_ENDPOINT')
     if not endpoint_url:
         logger.error("Please set the `MCP_ENDPOINT` environment variable")

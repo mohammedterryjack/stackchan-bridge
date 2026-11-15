@@ -1,18 +1,18 @@
 # Stack-chan MCP bridge
 
-A Docker container that gives an M5Stack Stack-chan (running Xiaozhi firmware, connected to the xiaozhi.me cloud) extra tools over MCP: web search, news, time, prayer times, Quran/Hadith, Tanakh, Rumi, Aesop, hadith commentary, dreams of the Prophet, Sufi classics (al-Ghazali, Ibn Arabi, al-Jilani), Hilyat al-Awliya, recipes, Japanese lessons in romaji, maps and more. It runs one local MCP server process exposing 67 tools. Replies are short, speakable plain text, and each tool call has an 8 second deadline. Errors fail loudly with a spoken message rather than silently falling back.
+A Docker container that gives an M5Stack Stack-chan (running Xiaozhi firmware, connected to the xiaozhi.me cloud) extra tools over MCP: web search, news, time, prayer times, Quran/Hadith, Tanakh, Rumi, Aesop, hadith commentary, dreams of the Prophet, Sufi classics (al-Ghazali, Ibn Arabi, al-Jilani), Hilyat al-Awliya, recipes, Japanese lessons in romaji, maps and more. It runs one local MCP server process exposing 68 tools. Replies are short, speakable plain text, and each tool call has an 8 second deadline. Errors fail loudly with a spoken message rather than silently falling back.
 
 ## How it works
 `mcp_pipe.py` opens one WebSocket to your xiaozhi.me agent's MCP endpoint per entry in `mcp_config.json` and starts each as a child process (stdio). There is one: `stackchan` (`server.py`, one FastMCP app in `app.py` that every `*_server.py` module registers its tools on). When you talk to Stack-chan, the Xiaozhi cloud can call these tools and read the result aloud. Tools are only used while someone is talking to the robot.
 
 No book text is held in memory: every Hugging Face dataset (Rumi, Aesop, zines, Bahjat, dreams, Sufi classics, Hilya, female awliya, Japanese phrases, gospel, Ethiopian canon) is queried on demand by `hf_data.py`, which points DuckDB views at the remote parquet (pinned to the dataset revision) and reads only the byte ranges a query needs. Only HTTP metadata and parquet footers are cached; file bytes are not (`enable_external_file_cache=false`), DuckDB is capped by `DUCKDB_MEMORY_LIMIT` (default 64MB) and spills to /tmp/duckdb. Each query has a 7 s limit; if Hugging Face is slow or unreachable the tool says so aloud (no fallback). Calls take about 0.6-2 s. (The datasets-server rows/search/filter API was measured too slow for the 8 s deadline: /filter took 15-60 s.)
 
-## Tools (67, grouped by module; all served by `stackchan`)
+## Tools (68, grouped by module; all served by `stackchan`)
 - calculator: calculator, more_text (pages through long replies), and the bookmark tools bookmark_continue, bookmark_list, bookmark_set, bookmark_clear (served by mcp_pipe.py on the stackchan connection; see Bookmarks below)
 
 Reply cap: mcp_pipe.py caps every tool reply at ~800 chars (max 1000), splitting on sentence/verse boundaries with "Part N of M" notes; Stack-chan calls more_text(part=N) to continue.
 
-- web-search: web_search, web_read (DuckDuckGo: 5 min cache, 2 s between searches; on a bot check or dropped connection it stops for 15 min and says 'DuckDuckGo is rate-limiting us, try again in N minutes' instead of retrying)
+- web-search: web_search, web_read (DuckDuckGo: 5 min cache, 2 s between searches; on a bot check or dropped connection it stops for 15 min and says 'DuckDuckGo is rate-limiting us, try again in N minutes' instead of retrying; each call has one 6.5 s budget for the gap wait, connect, redirects and body, so it always answers with its own error before the 8 s pipe deadline)
 - time: time_now, time_convert (city or timezone required, no default)
 - hackernews: hn_top_stories, hn_search, hn_story, hn_user
 - youtube-search: youtube_search
@@ -33,13 +33,14 @@ Reply cap: mcp_pipe.py caps every tool reply at ~800 chars (max 1000), splitting
 - japanese: japanese_word, japanese_phrase (random, by topic/level, or search with query), japanese_to_romaji (learn Japanese by voice: replies are ASCII romaji only, English first then 'In Japanese: ...', so the English TTS voice can read them; words live from the jisho.org API with a small in-memory cache; ~147k Tatoeba eng-jpn phrase pairs (CC BY 2.0 FR) with precomputed romaji via HF dataset MTerryJack/japanese-phrases, built by tools/build_japanese_phrases.py; romaji from fugashi + unidic-lite baked into the image)
 - gospel: gospel_read (no chapter = random verse), gospel_search (no query = list books) (Matthew, Mark, Luke, John from the World English Bible and the Gospel of Barnabas, Ragg 1907; one row per verse via HF dataset)
 - ethiopian-canon: ethiopian_read (no chapter = random verse), ethiopian_search (no query = list books) (Ethiopian Orthodox canon books not in the Tanakh or gospel tools, in their source language where possible, which the AI translates or explains: Ge'ez 1 Enoch, Jubilees, Sirach, Wisdom, Baruch, 4 Baruch, 1-3 Meqabyan, Canons of Clement and Acts to Revelation; Amharic EOTC Qalementos, Didesqelya, Tobit, Judith, 1-2 Esdras (Ezra Kale/Sutuel), Letter of Jeremiah, Azariah, Susanna and Bel; English only where no Ge'ez/Amharic exists: Sinodos and its Arabic/Sahidic recensions (Horner), Testament of Our Lord (Kidan stand-in), Gessew (Schodde), Apostolic Constitutions and 85 Canons (Abtelis stand-in), Additions to Esther, Prayer of Manasseh, Psalm 151)
+- bridge-logs: bridge_logs(minutes=15, tool=None, errors_only=True) (Stack-chan's own recent log, newest first, for 'what went wrong?' or 'why did search fail?': failed or slow tool calls with their error, deadlines, DuckDuckGo cooldowns, tool server restarts and Xiaozhi reconnects; mcp_pipe.py also writes its log and the server's stderr to /tmp/stackchan-bridge.log (tmpfs, rotating, at most 2 x 512 KB); the endpoint, URL queries, tokens, keys and secret-named environment values are redacted)
 - maps: map_search, map_nearby, map_distance (OpenStreetMap, keyless)
 
 Bookmarks: every book read tool saves where you stopped, one bookmark per book: quran_read (Quran), hadith_get (hadith collections), tanakh_read (Tanakh), gospel_read, ethiopian_read, rumi_read, aesop_read, bahjat_read, dreams_read, ghazali_read (Ihya), ibnarabi_read (Futuhat), jilani_read (Ghunya), hilya_read, sulami_women_read, safwa_women_read and zine_read. Random/search tools do not move a bookmark. Say "continue reading the Quran" (bookmark_continue reads the next passage through that book's read tool), "what am I reading?" (bookmark_list), "set my Rumi bookmark to 1:100" (bookmark_set) or "forget my Hilya bookmark" (bookmark_clear). They live in /data/bookmarks/bookmarks.json on the named Docker volume `stackchan-bookmarks` (stackchan-bridge only), so they survive rebuilds and restarts; writes are atomic under a file lock (bookmarks.py), and the bridge refuses to start if the volume is not writable. `make test` uses a separate smoke-test.json on the same volume and restarts the container once to prove bookmarks persist.
 
 Tool-list size: Xiaozhi caps the tool list it will accept (undocumented token limit), so descriptions are one or two sentences, random/list variants are folded into read/search (no args = random or list), and mcp_pipe strips titles, null defaults and Optional wrappers from schemas. After this the full list is ~30 KB.
 
-Tool-list logging: mcp_pipe logs each `<< initialize` / `<< tools/list` from Xiaozhi and `>> tools/list reply tools=N bytes=B` per connection, so `docker logs stackchan-bridge | grep 'tools/list'` shows what Xiaozhi was offered (about 22.5 KB for 67 tools on 1 connection). Xiaozhi documents a token cap on the tool list and a per-endpoint connection cap but publishes no numbers; the xiaozhi.me agent console shows them.
+Tool-list logging: mcp_pipe logs each `<< initialize` / `<< tools/list` from Xiaozhi and `>> tools/list reply tools=N bytes=B` per connection, so `docker logs stackchan-bridge | grep 'tools/list'` shows what Xiaozhi was offered (about 22.8 KB for 68 tools on 1 connection). Xiaozhi documents a token cap on the tool list and a per-endpoint connection cap but publishes no numbers; the xiaozhi.me agent console shows them.
 
 
 No API keys are needed: every tool uses free, keyless sources.
@@ -61,7 +62,7 @@ The first `make setup` creates `.env` from `.env.example` and stops with a messa
 | Command | What it does |
 |---|---|
 | `make setup` / `make run` | check prerequisites and `.env`, build and start the bridge |
-| `make test` | call tools from every module inside the running bridge (list in `tools/smoke.txt`); prints PASS/FAIL, exits non-zero on any failure |
+| `make test` | first `tools/test_bridge.py` (web tool time budget against stalled, slow-drip and dropping local servers; the mcp_pipe respawn race with a fake Xiaozhi; bridge_logs redaction), then call tools from every module inside the running bridge (list in `tools/smoke.txt`); prints PASS/FAIL, exits non-zero on any failure |
 | `make test-web` | opt-in: exactly one DuckDuckGo web search (`tools/smoke-web.txt`); kept out of `make test` so test runs don't trip DuckDuckGo's bot check |
 | `make logs` | follow the bridge logs (don't paste them publicly without checking for your endpoint) |
 | `make restart` / `make stop` | restart or stop the bridge |
@@ -97,7 +98,7 @@ The first argument is a server name from `mcp_config.json`; the second is `list`
 - **Changes don't show up:** rebuild; config is baked into the image.
 - **Stack-chan doesn't use a tool:** ask more explicitly (e.g. "use the maps tool to find pharmacies near ..."), and check the tool works with `tools/sc_t.py`.
 - **`web_read` says "empty body":** the page is built by JavaScript and has no text in its HTML.
-- **A tool times out:** the upstream service was slower than the 8 second deadline; try again.
+- **A tool times out:** the upstream service was slower than the 8 second deadline; mcp_pipe answers with an error, restarts the tool server and keeps the Xiaozhi connection (calls that arrive during the restart wait for it). Try again, or ask Stack-chan "what went wrong?" (bridge_logs).
 - Device features (reminders, head movement, LEDs) come from the robot's firmware, not this bridge.
 
 ## Data sources and credits

@@ -10,8 +10,12 @@ import contextvars
 import functools
 import json
 import logging
+import os
 import sys
 import time
+
+# mcp_pipe.py writes its log and every child's stderr here (rotating, tmpfs); bridge_logs_server.py reads it.
+BRIDGE_LOG = os.environ.get("BRIDGE_LOG_FILE", "/tmp/stackchan-bridge.log")
 
 _ids: contextvars.ContextVar[list] = contextvars.ContextVar("mcp_tool_ids")
 

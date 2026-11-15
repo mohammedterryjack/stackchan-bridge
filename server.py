@@ -27,6 +27,7 @@ import female_awliya_server  # noqa: F401
 import habib_omar_server  # noqa: F401
 import recipes_server  # noqa: F401
 import japanese_server  # noqa: F401
+import bridge_logs_server  # noqa: F401
 from app import mcp
 from hf_data import warm_all
 

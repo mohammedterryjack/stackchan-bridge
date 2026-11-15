@@ -133,3 +133,4 @@ stackchan|safwa_women_read|{}
 stackchan|tanakh_read|{}
 stackchan|tanakh_read|{"book":"Psalms","chapter":23}
 stackchan|tanakh_read|{"book":"Isaiah"}
+stackchan|bridge_logs|{"minutes":60,"errors_only":false}
