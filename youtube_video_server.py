@@ -34,6 +34,18 @@ CACHE_KEEP = 40
 CAP_KEY, CAP_LABEL = "youtube-captions", "YouTube captions"  # shared cooldown + pacing key in stackchan_http
 CAP_COOLDOWN_S = 30 * 60
 CAP_PHRASE = "YouTube is blocking caption requests from this network right now"
+WARP_KEY, WARP_LABEL = "youtube-captions-warp", "YouTube captions through WARP"  # own cooldown: the direct (home IP) one says nothing about WARP
+WARP_PHRASE = "YouTube is blocking caption requests even through the WARP proxy right now"
+
+
+def _proxy() -> str:
+    """Captions ONLY go through YT_PROXY_URL (compose sets it to the WARP container); everything else stays direct.
+    Unset = direct from this network. Set = always the proxy: it is never skipped when it is down (no silent fallback)."""
+    return os.environ.get("YT_PROXY_URL", "").strip()
+
+
+def _cap() -> tuple[str, str, str]:
+    return (WARP_KEY, WARP_LABEL, WARP_PHRASE) if _proxy() else (CAP_KEY, CAP_LABEL, CAP_PHRASE)
 _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="yt")
 _ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
@@ -91,9 +103,14 @@ def oembed(vid: str) -> tuple[str, str]:
 
 
 def _error(vid: str, e: Exception) -> RuntimeError:
+    if _proxy() and isinstance(e, requests.exceptions.RequestException):
+        # the proxy itself (or its tunnel to YouTube) is down: say so, never retry direct from the home IP
+        return RuntimeError("The WARP proxy that fetches YouTube captions isn't answering "
+                            f"({type(e).__name__}), so video {vid} can't be read. Ask Mo to restart the stackchan-warp container.")
     if isinstance(e, (IpBlocked, RequestBlocked)):
         # an IP-based limit: no header trick fixes it, and every retry can extend it, so nothing is sent for 30 minutes
-        return sh.start_cooldown(CAP_KEY, CAP_COOLDOWN_S, f"{type(e).__name__} on the caption download", CAP_LABEL, phrase=CAP_PHRASE)
+        key, label, phrase = _cap()
+        return sh.start_cooldown(key, CAP_COOLDOWN_S, f"{type(e).__name__} on the caption download", label, phrase=phrase)
     if isinstance(e, TranscriptsDisabled):
         return RuntimeError(f"Video {vid} has captions turned off, so there is no transcript to read.")
     if isinstance(e, NoTranscriptFound):
@@ -112,9 +129,10 @@ def _error(vid: str, e: Exception) -> RuntimeError:
 
 
 def _download(vid: str, language: str | None) -> dict:
-    sh.check_cooldown(CAP_KEY, CAP_LABEL, CAP_PHRASE)
-    sh.pace(CAP_KEY, sh.PROFILES[CAP_KEY].min_gap, sh.PROFILES[CAP_KEY].jitter, time.monotonic() + BUDGET_S, CAP_LABEL)
-    proxy = os.environ.get("YT_PROXY_URL", "").strip()  # optional, unset by default: a rotating residential proxy for captions only
+    key, label, phrase = _cap()
+    sh.check_cooldown(key, label, phrase)
+    sh.pace(key, sh.PROFILES[CAP_KEY].min_gap, sh.PROFILES[CAP_KEY].jitter, time.monotonic() + BUDGET_S, label)
+    proxy = _proxy()
     api = YouTubeTranscriptApi(http_client=_TimeoutSession(),
                                proxy_config=GenericProxyConfig(http_url=proxy, https_url=proxy) if proxy else None)
     try:
@@ -154,7 +172,7 @@ def _load(vid: str, language: str | None) -> dict:
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             return json.load(f)
-    sh.check_cooldown(CAP_KEY, CAP_LABEL, CAP_PHRASE)  # blocked: say so at once, send nothing
+    sh.check_cooldown(*_cap())  # blocked: say so at once, send nothing
     t0 = time.monotonic()
     data, (data["title"], data["channel"]) = _both(vid, language)
     tmp = path + ".tmp"

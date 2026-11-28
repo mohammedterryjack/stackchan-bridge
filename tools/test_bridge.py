@@ -13,6 +13,7 @@ import os, sys, json, time, socket, threading, asyncio, tempfile
 T = tempfile.mkdtemp(prefix="sc-test-", dir="/tmp")
 os.environ.update(STACKCHAN_HTTP_DIR=f"{T}/http", BRIDGE_LOG_FILE=f"{T}/bridge.log", MCP_TOOL_DEADLINE_S="4",
                   MCP_CONFIG=f"{T}/mcp_config.json", BOOKMARKS_FILE="/data/bookmarks/smoke-test.json", STACKCHAN_WARM="none")
+os.environ.pop("YT_PROXY_URL", None)  # compose sets it to WARP in the container; the tests set it themselves
 sys.path.insert(0, "/app")
 FAILS = []
 
@@ -171,6 +172,7 @@ os.remove(os.environ["BRIDGE_LOG_FILE"])
 os.environ["YT_CACHE_DIR"] = f"{T}/yt-cache"
 import youtube_video_server as Y
 yt = getattr(Y.youtube_video, "fn", Y.youtube_video)
+_real_download = Y._download
 ids = {"https://youtu.be/svUxhJzV3Ow?is=abc": "svUxhJzV3Ow", "https://www.youtube.com/live/BB1OS9zrDDo?si=x": "BB1OS9zrDDo",
        "youtube.com/shorts/BZnqoczto6Q": "BZnqoczto6Q", "https://m.youtube.com/watch?v=-o_NxzYvaCc&t=5": "-o_NxzYvaCc", "wDa48bpJbww": "wDa48bpJbww"}
 check("youtube_video understands every link shape", all(Y.video_id(k) == v for k, v in ids.items()))
@@ -193,6 +195,21 @@ check("youtube_video stalled YouTube answers itself within budget", err is not N
 from youtube_transcript_api import IpBlocked, TranscriptsDisabled
 check("youtube_video says clearly when YouTube blocks or captions are off",
       "blocking caption requests" in str(Y._error("x", IpBlocked("x"))) and "captions turned off" in str(Y._error("x", TranscriptsDisabled("x"))))
+# WARP: captions (only) go through YT_PROXY_URL; a dead proxy is a loud spoken error, never a silent direct request
+import requests as _rq
+os.environ["YT_PROXY_URL"] = "http://127.0.0.1:9"  # nothing listens there
+dt, _, err = timed(_real_download, "eeeeeeeeeee", None)
+check("youtube_video: an unreachable WARP proxy fails loudly naming WARP and the container (no fallback to direct)",
+      err is not None and "WARP proxy" in err and "stackchan-warp" in err and dt < 6, f"{dt:.1f}s: {str(err)[:80]}")
+msg = str(Y._error("x", _rq.exceptions.ConnectTimeout("x")))
+check("youtube_video: a proxy timeout also names WARP", "WARP proxy" in msg and "ConnectTimeout" in msg)
+check("youtube_video: with the proxy set captions use their own WARP cooldown (the home-IP one is untouched)",
+      Y._cap()[0] == "youtube-captions-warp" and "even through the WARP proxy" in str(Y._error("x", IpBlocked("x"))))
+dt, _, err = timed(Y._load, "ddddddddddd", None)
+check("youtube_video: the WARP cooldown stops caption requests and says when to retry",
+      err is not None and "even through the WARP proxy" in err and "30 minutes" in err and dt < 0.5, f"{dt:.2f}s: {str(err)[:80]}")
+os.environ.pop("YT_PROXY_URL")
+check("youtube_video: with no proxy set captions are direct again and the direct key is used", Y._cap()[0] == "youtube-captions")
 import telegram_channel as TG
 page = ('<div class="tgme_widget_message_wrap"><div data-post="Chan/1"><div class="tgme_widget_message_text js-message_text">'
         'A talk<br/>https://youtu.be/svUxhJzV3Ow?si=q and also <a href="https://www.youtube.com/live/BB1OS9zrDDo?si=z">https://www.youtube.com/live/BB1OS9zrDDo?si=z</a>'

@@ -185,6 +185,12 @@ def start_cooldown(key: str, seconds: float, why: str, label: str = "", phrase: 
     return _blocked(key, label, phrase, seconds, why)
 
 
+def clear_cooldown(key: str) -> bool:
+    """Forget a cooldown (only used when the thing that was blocked has been replaced, e.g. a new WARP address)."""
+    with _locked_state() as st:
+        return st["cool"].pop(key, None) is not None
+
+
 def pace(key: str, gap: float, jitter: float = 0.0, deadline: float | None = None, label: str = "") -> None:
     """Wait for this key's turn (gap + jitter since its previous request, across processes); the wait counts against
     the caller's deadline, and a wait that cannot fit fails at once instead of overrunning it."""

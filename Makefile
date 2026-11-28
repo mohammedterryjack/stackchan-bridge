@@ -6,7 +6,7 @@ COMPOSE := docker compose
 PLACEHOLDER := your-xiaozhi-mcp-endpoint-goes-here
 SMOKE ?= tools/smoke.txt
 
-.PHONY: help check env build up setup run logs test test-web test-youtube stop restart
+.PHONY: help check env build up setup run logs test test-web test-youtube stop restart warp-rotate
 
 help:
 	@echo "make setup    check tools, check .env, build and start the bridge"
@@ -14,6 +14,7 @@ help:
 	@echo "make logs     follow bridge logs"
 	@echo "make test     call tools from every module inside the running bridge"
 	@echo "make test-web  opt-in: one DuckDuckGo web search (kept out of make test so it never trips their bot check)"
+	@echo "make warp-rotate  fresh WARP account (new egress address) when YouTube blocks captions through WARP too"
 	@echo "make test-youtube  opt-in: live YouTube caption reads (kept out of make test so it never trips YouTube's caption limit)"
 	@echo "make stop     stop the bridge"
 	@echo "make restart  restart the bridge"
@@ -32,7 +33,17 @@ build: check env
 	$(COMPOSE) build stackchan-bridge
 
 up: check env
-	$(COMPOSE) up -d --build --no-deps stackchan-bridge
+	$(COMPOSE) up -d --build --no-deps stackchan-bridge warp
+
+# YouTube rate-limits caption downloads per IP, and WARP gives every registered account its own address: when WARP is blocked
+# too, a fresh account (a fresh address and a fresh quota) takes about 20 seconds instead of a 30 minute wait.
+warp-rotate: check env
+	$(COMPOSE) stop warp
+	docker rm -f $${WARP_CONTAINER:-stackchan-warp} >/dev/null
+	docker volume rm stackchan-warp >/dev/null
+	$(COMPOSE) up -d --build --no-deps warp
+	@docker exec $(CONTAINER) python -c "import stackchan_http as sh; print('WARP cooldown cleared' if sh.clear_cooldown('youtube-captions-warp') else 'no WARP cooldown was set')"
+	@echo "New WARP account registered (check: docker logs --tail 3 stackchan-warp). Captions work again; the home-IP cooldown is untouched."
 
 setup run: up
 	@echo "Bridge started as $(CONTAINER). Check with: make logs  /  make test"
