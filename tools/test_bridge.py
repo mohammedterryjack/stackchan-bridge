@@ -3,7 +3,8 @@
    connection (own DDG state file, so the live cooldown is untouched);
 2. mcp_pipe: a tools/call that arrives while the child respawns after a deadline waits for it and is answered,
    on the same WebSocket (fake Xiaozhi + stub child); a send on a closed socket does not raise;
-3. bridge_logs redacts the endpoint, URL queries, tokens and secret env values.
+3. bridge_logs redacts the endpoint, URL queries, tokens and secret env values;
+4. youtube_video (link shapes, overview/parts, disk cache, time budget, spoken errors) and the Telegram reader's YouTube ids.
 Never prints secrets: a leak is reported by number only."""
 import os, sys, json, time, socket, threading, asyncio, tempfile
 T = tempfile.mkdtemp(prefix="sc-test-", dir="/tmp")
@@ -162,6 +163,44 @@ check("bridge_logs redacts endpoint, URL queries, tokens and secrets", not leaks
 check("bridge_logs still says what went wrong", all(w in out for w in ("web_search took over 8 seconds", "web_read failed", "lost the Xiaozhi connection")) and len(out) <= 1000, f"{len(out)} chars")
 check("bridge_logs tool filter", "web_read" not in logs(minutes=5, tool="search"))
 os.remove(os.environ["BRIDGE_LOG_FILE"])
+
+# ---- 4. youtube_video + telegram channel reader (no network: stubs and a fixture page)
+os.environ["YT_CACHE_DIR"] = f"{T}/yt-cache"
+import youtube_video_server as Y
+yt = getattr(Y.youtube_video, "fn", Y.youtube_video)
+ids = {"https://youtu.be/svUxhJzV3Ow?is=abc": "svUxhJzV3Ow", "https://www.youtube.com/live/BB1OS9zrDDo?si=x": "BB1OS9zrDDo",
+       "youtube.com/shorts/BZnqoczto6Q": "BZnqoczto6Q", "https://m.youtube.com/watch?v=-o_NxzYvaCc&t=5": "-o_NxzYvaCc", "wDa48bpJbww": "wDa48bpJbww"}
+check("youtube_video understands every link shape", all(Y.video_id(k) == v for k, v in ids.items()))
+check("youtube_video rejects a non-YouTube link", timed(Y.video_id, "https://example.com/watch?v=svUxhJzV3Ow")[2] is not None)
+rows = [[i * 6.0, ("[Music] " if i == 0 else "") + f"sentence number {i} of the lesson about patience"] for i in range(400)]
+Y._download = lambda vid, lang: {"lang": "ar", "auto": True, "rows": rows, "all": ["ar"]}
+Y.oembed = lambda vid: ("A very long lesson title " * 8, "Test Channel")
+ov = yt("aaaaaaaaaaa")
+check("youtube_video overview fits one reply and offers the parts", len(ov) <= 1000 and "part=1" in ov and "[Music]" not in ov and "Test Channel" in ov, f"{len(ov)} chars")
+p2 = yt("aaaaaaaaaaa", part=2)
+check("youtube_video part 2 is a short continuable chunk", 600 <= len(p2) <= 1000 and "part=3" in p2 and "Part 2 of" in p2, f"{len(p2)} chars")
+check("youtube_video part out of range fails loudly", "out of range" in (timed(yt, "aaaaaaaaaaa", 999)[2] or ""))
+Y._download = lambda *a: (_ for _ in ()).throw(AssertionError("second read must come from the disk cache"))
+check("youtube_video second read comes from the disk cache", "Opening:" in yt("aaaaaaaaaaa"))
+import time as _t
+Y.BUDGET_S = 1.5
+Y._download = lambda vid, lang: _t.sleep(5)
+dt, _, err = timed(yt, "bbbbbbbbbbb")
+check("youtube_video stalled YouTube answers itself within budget", err is not None and "didn't answer within 1.5 seconds" in err and dt < 2.5, f"{dt:.1f}s: {err}")
+from youtube_transcript_api import IpBlocked, TranscriptsDisabled
+check("youtube_video says clearly when YouTube blocks or captions are off",
+      "blocking caption requests" in str(Y._error("x", IpBlocked("x"))) and "captions turned off" in str(Y._error("x", TranscriptsDisabled("x"))))
+import telegram_channel as TG
+page = ('<div class="tgme_widget_message_wrap"><div data-post="Chan/1"><div class="tgme_widget_message_text js-message_text">'
+        'A talk<br/>https://youtu.be/svUxhJzV3Ow?si=q and also <a href="https://www.youtube.com/live/BB1OS9zrDDo?si=z">https://www.youtube.com/live/BB1OS9zrDDo?si=z</a>'
+        '</div><time datetime="2026-11-20T10:00:00+00:00"></time></div></div>'
+        '<div class="tgme_widget_message_wrap"><div data-post="Chan/2"><time datetime="2026-11-21T10:00:00+00:00"></time></div></div>')
+TG.fetch = lambda ch: page
+got = TG.posts("Chan")
+check("telegram reader pulls YouTube ids out and keeps links unspoken",
+      len(got) == 1 and sorted(got[0]["videos"]) == ["BB1OS9zrDDo", "svUxhJzV3Ow"] and "youtu" not in got[0]["body"] and "(YouTube video)" in got[0]["body"], str(got[0]["videos"]) if got else "no posts")
+import ahmed_saad_server as AS, habib_omar_server as HB
+check("teacher tools registered", all(hasattr(m, n) for m, n in ((AS, "ahmed_saad_updates"), (HB, "habib_omar_latest"), (HB, "habib_omar_read"))))
 
 print(f"test_bridge: {len(FAILS)} failed" if FAILS else "test_bridge: all passed")
 os._exit(1 if FAILS else 0)  # don't wait for the stalled test servers' worker threads

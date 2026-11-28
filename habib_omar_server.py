@@ -18,6 +18,7 @@ import httpx
 from app import mcp
 from hijridate import Hijri
 
+import telegram_channel as tg
 from mcp_tool_log import get_logger, logged, note
 
 log = get_logger("HABIB_OMAR")
@@ -103,28 +104,7 @@ def _news() -> list[dict]:
 
 
 def _telegram() -> list[dict]:
-    page = _fetch(TELEGRAM).text
-    blocks = re.split(r'<div class="tgme_widget_message_wrap', page)[1:]
-    if not blocks:
-        raise RuntimeError("t.me/s/HabibOmar has no messages (layout may have changed)")
-    out = []
-    for b in blocks:
-        post = re.search(r'data-post="(HabibOmar/\d+)"', b)
-        when = re.search(r'<time datetime="([^"]+)"', b)
-        if not post or not when:
-            raise RuntimeError("t.me/s/HabibOmar message without id or time (layout may have changed)")
-        txt = re.search(r'<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)</div>', b)
-        body = _clean(txt.group(1)) if txt else ""
-        if not body:
-            continue  # photo/video post with no caption: nothing to speak
-        dt = datetime.fromisoformat(when.group(1)).astimezone(timezone.utc)
-        flat = re.sub(r"\s+", " ", body)
-        title = flat if len(flat) <= 140 else flat[:140].rsplit(" ", 1)[0] + "..."
-        out.append({"source": "telegram", "title": title, "when": dt, "date": f"{dt:%Y-%m-%d %H:%M} UTC",
-                    "link": "https://t.me/" + post.group(1), "body": body})
-    if not out:
-        raise RuntimeError("t.me/s/HabibOmar returned no text messages")
-    return out
+    return tg.posts("HabibOmar")
 
 
 def _youtube() -> list[dict]:
@@ -143,7 +123,7 @@ def _youtube() -> list[dict]:
         dt = datetime.fromisoformat(p.group(1)).astimezone(timezone.utc)
         title = html.unescape(t.group(1)).strip()
         out.append({"source": "youtube", "title": title, "when": dt, "date": f"{dt:%Y-%m-%d %H:%M} UTC",
-                    "link": f"https://www.youtube.com/watch?v={v.group(1)}", "vid": v.group(1),
+                    "link": f"https://www.youtube.com/watch?v={v.group(1)}", "vid": v.group(1), "videos": [v.group(1)],
                     "body": title + "\n" + (_clean(desc.group(1)) if desc else "")})
     return out
 
@@ -177,8 +157,8 @@ def _items(src: str) -> list[dict]:
     names = SOURCES if src == "all" else (src,)
     items = [it for n in names for it in _FETCH[n]()]
     if src == "all":
-        tg_text = " ".join(it["body"] for it in items if it["source"] == "telegram")
-        items = [it for it in items if not (it["source"] == "youtube" and it["vid"] in tg_text)]
+        tg_vids = {v for it in items if it["source"] == "telegram" for v in it["videos"]}
+        items = [it for it in items if not (it["source"] == "youtube" and it["vid"] in tg_vids)]
     items.sort(key=lambda it: it["when"], reverse=True)
     _last_list[src] = items
     return items
@@ -198,15 +178,18 @@ def habib_omar_latest(source: str | None = None, limit: int = 5) -> str:
         raise ValueError(f"limit must be between 1 and {MAX_LIMIT}")
     src = _source(source)
     items = _items(src)[: int(limit)]
+    tg.name_bare_videos(items)
     note(*[it["link"] for it in items])
     lines = [f"{LABEL}, latest ({src}), newest first:"]
     for i, it in enumerate(items, 1):
         bit = f"{i}. [{it['source']}, {it['date']}, {_age(it['when'])}] {it['title']}"
+        if it.get("videos"):
+            bit += f" [video {it['videos'][0]}]"
         if it.get("summary"):
             sm = it["summary"]
             bit += f" - {sm if len(sm) <= 120 else sm[:117] + '...'}"
         lines.append(bit)
-    lines.append(f"Open with habib_omar_read(index=N{'' if src == 'all' else f', source={src!r}'}).")
+    lines.append(f"Open with habib_omar_read(index=N{'' if src == 'all' else f', source={src!r}'}); open a video with youtube_video.")
     return "\n".join(lines)
 
 
@@ -264,4 +247,4 @@ def habib_omar_read(index: int | None = None, url: str | None = None, part: int 
         more = (f"habib_omar_read(index={int(index)}, part={p + 1}" + (f", source={source!r})" if source else ")")
                 if index is not None else f"habib_omar_read(url=..., part={p + 1})")
     head = f"{LABEL}. [{item['source']}" + (f", {item['date']}" if item.get("date") else "") + f"] {item['title']}. Part {p} of {len(parts)}:"
-    return "\n".join([head, parts[p - 1], f"Next: {more}"])
+    return "\n".join(x for x in [head, parts[p - 1], tg.videos_note(item), f"Next: {more}"] if x)

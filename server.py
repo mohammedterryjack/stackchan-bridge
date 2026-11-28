@@ -25,6 +25,8 @@ import ethiopian_server  # noqa: F401
 import hilya_server  # noqa: F401
 import female_awliya_server  # noqa: F401
 import habib_omar_server  # noqa: F401
+import ahmed_saad_server  # noqa: F401
+import youtube_video_server  # noqa: F401
 import recipes_server  # noqa: F401
 import japanese_server  # noqa: F401
 import bridge_logs_server  # noqa: F401
