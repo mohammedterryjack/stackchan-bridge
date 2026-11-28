@@ -14,7 +14,7 @@ help:
 	@echo "make logs     follow bridge logs"
 	@echo "make test     call tools from every module inside the running bridge"
 	@echo "make test-web  opt-in: one DuckDuckGo web search (kept out of make test so it never trips their bot check)"
-	@echo "make warp-rotate  fresh WARP account (new egress address) when YouTube blocks captions through WARP too"
+	@echo "make warp-rotate  force a fresh WARP account now (auto-rotate also does this when YouTube blocks the current one)"
 	@echo "make test-youtube  opt-in: live YouTube caption reads (kept out of make test so it never trips YouTube's caption limit)"
 	@echo "make stop     stop the bridge"
 	@echo "make restart  restart the bridge"
@@ -35,15 +35,20 @@ build: check env
 up: check env
 	$(COMPOSE) up -d --build --no-deps stackchan-bridge warp
 
-# YouTube rate-limits caption downloads per IP, and WARP gives every registered account its own address: when WARP is blocked
-# too, a fresh account (a fresh address and a fresh quota) takes about 20 seconds instead of a 30 minute wait.
+# Force a fresh WARP account now (bypasses the 10 min / 6-per-day auto-rotate cap). Uses the in-container rotate path
+# (a trigger file on the shared control volume) so the bridge never needs the docker socket. If the warp container is
+# down, fall back to wiping the account volume and starting it again.
 warp-rotate: check env
-	$(COMPOSE) stop warp
-	docker rm -f $${WARP_CONTAINER:-stackchan-warp} >/dev/null
-	docker volume rm stackchan-warp >/dev/null
-	$(COMPOSE) up -d --build --no-deps warp
+	@if docker exec $${WARP_CONTAINER:-stackchan-warp} true >/dev/null 2>&1; then \
+	  docker exec $(CONTAINER) python -c "import warp_ctl, sys; sys.exit(0 if warp_ctl.force_and_wait() else 1)"; \
+	else \
+	  $(COMPOSE) stop warp; \
+	  docker rm -f $${WARP_CONTAINER:-stackchan-warp} >/dev/null; \
+	  docker volume rm stackchan-warp >/dev/null; \
+	  $(COMPOSE) up -d --build --no-deps warp; \
+	fi
 	@docker exec $(CONTAINER) python -c "import stackchan_http as sh; print('WARP cooldown cleared' if sh.clear_cooldown('youtube-captions-warp') else 'no WARP cooldown was set')"
-	@echo "New WARP account registered (check: docker logs --tail 3 stackchan-warp). Captions work again; the home-IP cooldown is untouched."
+	@echo "New WARP account registered. Captions work again; the home-IP cooldown is untouched."
 
 setup run: up
 	@echo "Bridge started as $(CONTAINER). Check with: make logs  /  make test"

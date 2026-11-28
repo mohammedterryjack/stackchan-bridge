@@ -12,7 +12,8 @@ Never prints secrets: a leak is reported by number only."""
 import os, sys, json, time, socket, threading, asyncio, tempfile
 T = tempfile.mkdtemp(prefix="sc-test-", dir="/tmp")
 os.environ.update(STACKCHAN_HTTP_DIR=f"{T}/http", BRIDGE_LOG_FILE=f"{T}/bridge.log", MCP_TOOL_DEADLINE_S="4",
-                  MCP_CONFIG=f"{T}/mcp_config.json", BOOKMARKS_FILE="/data/bookmarks/smoke-test.json", STACKCHAN_WARM="none")
+                  MCP_CONFIG=f"{T}/mcp_config.json", BOOKMARKS_FILE="/data/bookmarks/smoke-test.json", STACKCHAN_WARM="none",
+                  WARP_CTL_DIR=f"{T}/warp-ctl")  # never the live control volume
 os.environ.pop("YT_PROXY_URL", None)  # compose sets it to WARP in the container; the tests set it themselves
 sys.path.insert(0, "/app")
 FAILS = []
@@ -210,6 +211,140 @@ check("youtube_video: the WARP cooldown stops caption requests and says when to 
       err is not None and "even through the WARP proxy" in err and "30 minutes" in err and dt < 0.5, f"{dt:.2f}s: {str(err)[:80]}")
 os.environ.pop("YT_PROXY_URL")
 check("youtube_video: with no proxy set captions are direct again and the direct key is used", Y._cap()[0] == "youtube-captions")
+
+import stackchan_http as sh
+# Auto-rotate: when YouTube blocks WARP, the bridge writes a trigger file (fake watcher here; the real one is the
+# warp container). Own http state dir so the 30 min cooldowns started above stay intact for the later tests.
+import warp_ctl, json as _json, threading as _th
+Y.BUDGET_S = 6.5
+Y._download = _real_download
+_http_dir = sh.DIR
+sh.DIR = f"{T}/http-rotate"
+os.makedirs(sh.DIR, exist_ok=True)
+os.makedirs(os.environ["WARP_CTL_DIR"], exist_ok=True)
+os.environ["YT_PROXY_URL"] = "http://warp:8080"
+
+class _CapTrack:
+    language_code, is_generated = "en", False
+    def fetch(self):
+        return [type("S", (), {"start": 0.0, "text": "hello from captions"})()]
+
+class _ApiBlocked:
+    def __init__(self, *a, **k):
+        pass
+    def list(self, vid):
+        raise IpBlocked(vid)
+
+class _ApiOnceBlocked:
+    calls = 0
+    def __init__(self, *a, **k):
+        pass
+    def list(self, vid):
+        type(self).calls += 1
+        if type(self).calls == 1:
+            raise IpBlocked(vid)
+        return [_CapTrack()]
+
+def _fake_warp(mode, complete_in=0.0):
+    stop = _th.Event()
+    ctl = os.environ["WARP_CTL_DIR"]
+    def loop():
+        while not stop.is_set():
+            for name in ("force", "request"):
+                path = os.path.join(ctl, name)
+                if not os.path.exists(path):
+                    continue
+                try:
+                    body = _json.load(open(path))
+                except Exception:
+                    body = {}
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+                req, now = body.get("id") or "", _t.time()
+                base = {"request": req, "last_rotate": 0, "last_attempt": now, "day": "2026-11-28",
+                        "count_today": 0, "updated": now}
+                if mode == "too-soon":
+                    base.update(state="denied", reason="too-soon", count_today=1)
+                elif mode == "daily-cap":
+                    base.update(state="denied", reason="daily-cap", count_today=6)
+                elif mode == "fail":
+                    base.update(state="failed", reason="register-failed")
+                elif mode == "hang":
+                    base.update(state="rotating", reason="IpBlocked")
+                elif mode == "quick":
+                    _json.dump({**base, "state": "rotating", "reason": "IpBlocked"}, open(os.path.join(ctl, "status.json"), "w"))
+                    if complete_in:
+                        _t.sleep(complete_in)
+                    now = _t.time()
+                    base.update(state="ready", reason="IpBlocked", last_rotate=now, updated=now, count_today=1)
+                _json.dump(base, open(os.path.join(ctl, "status.json"), "w"))
+            _t.sleep(0.05)
+    _th.Thread(target=loop, daemon=True).start()
+    return stop
+
+def _cleanup_ctl():
+    for n in ("request", "force", "status.json"):
+        try:
+            os.remove(os.path.join(os.environ["WARP_CTL_DIR"], n))
+        except FileNotFoundError:
+            pass
+
+Y.YouTubeTranscriptApi = _ApiBlocked
+stop = _fake_warp("hang")
+dt, _, err = timed(_real_download, "fffffffff01", None)
+stop.set()
+check("youtube_video: a WARP block starts a rotate and says it is switching address (no 30 min cooldown)",
+      err is not None and "switching to a fresh one" in err and "moment" in err
+      and sh.cooldown_remaining("youtube-captions-warp")[0] == 0, f"{dt:.1f}s: {str(err)[:90]}")
+_cleanup_ctl()
+
+stop = _fake_warp("quick", complete_in=0.2)
+Y.YouTubeTranscriptApi = _ApiOnceBlocked
+dt, out, err = timed(_real_download, "fffffffff02", None)
+stop.set()
+check("youtube_video: if the new WARP address is ready in time, the caption download is retried once",
+      err is None and out and out["rows"] and _ApiOnceBlocked.calls == 2, f"{dt:.1f}s: {err or out}")
+_cleanup_ctl()
+
+# leftover status=rotating: _load/_gate must speak the switching phrase and not call YouTube
+_json.dump({"state": "rotating", "request": "x", "reason": "IpBlocked", "last_rotate": 0, "last_attempt": 1,
+            "day": "2026-11-28", "count_today": 0, "updated": 1}, open(os.path.join(os.environ["WARP_CTL_DIR"], "status.json"), "w"))
+Y.YouTubeTranscriptApi = _ApiBlocked
+dt, _, err = timed(Y._load, "fffffffff03", None)
+check("youtube_video: while a WARP rotate is in flight, nothing is sent and the spoken error says to try shortly",
+      err is not None and "switching to a fresh one" in err and dt < 0.5, f"{dt:.2f}s: {str(err)[:90]}")
+_cleanup_ctl()
+
+stop = _fake_warp("daily-cap")
+dt, _, err = timed(_real_download, "fffffffff04", None)
+stop.set()
+check("youtube_video: the daily WARP rotate cap is a 30 min cooldown naming the limit (no silent fallback)",
+      err is not None and "limit of 6" in err and "30 minutes" in err
+      and sh.cooldown_remaining("youtube-captions-warp")[0] > 0, f"{dt:.1f}s: {str(err)[:110]}")
+sh.clear_cooldown("youtube-captions-warp")
+_cleanup_ctl()
+
+stop = _fake_warp("too-soon")
+dt, _, err = timed(_real_download, "fffffffff05", None)
+stop.set()
+check("youtube_video: a too-soon WARP rotate is a 30 min cooldown saying an address was just tried",
+      err is not None and "already tried recently" in err and "30 minutes" in err, f"{dt:.1f}s: {str(err)[:110]}")
+sh.clear_cooldown("youtube-captions-warp")
+_cleanup_ctl()
+
+stop = _fake_warp("fail")
+dt, _, err = timed(_real_download, "fffffffff06", None)
+stop.set()
+check("youtube_video: a failed WARP rotate is said out loud, starts the cooldown, and does not fall back to direct",
+      err is not None and "switching to a fresh one failed" in err and "no direct fallback" in err
+      and "make warp-rotate" in err and sh.cooldown_remaining("youtube-captions-warp")[0] > 0,
+      f"{dt:.1f}s: {str(err)[:120]}")
+sh.clear_cooldown("youtube-captions-warp")
+_cleanup_ctl()
+sh.DIR = _http_dir
+os.environ.pop("YT_PROXY_URL")
 import telegram_channel as TG
 page = ('<div class="tgme_widget_message_wrap"><div data-post="Chan/1"><div class="tgme_widget_message_text js-message_text">'
         'A talk<br/>https://youtu.be/svUxhJzV3Ow?si=q and also <a href="https://www.youtube.com/live/BB1OS9zrDDo?si=z">https://www.youtube.com/live/BB1OS9zrDDo?si=z</a>'

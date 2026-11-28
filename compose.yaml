@@ -8,11 +8,14 @@ services:
     mem_limit: 448m  # measured ~120 MiB idle; make test runs a second server.py per call
     env_file: .env
     environment:
+      TZ: Europe/London
       YT_PROXY_URL: http://warp:8080  # YouTube CAPTIONS only go through the WARP container (no fallback to direct)
+      WARP_CTL_DIR: /data/warp-ctl  # shared with warp: trigger a fresh account, never the docker socket or the keys
     read_only: true
     tmpfs: ["/tmp", "/home/bridge:uid=1000,gid=1000"]
     volumes:
       - bookmarks:/data/bookmarks
+      - warp-ctl:/data/warp-ctl  # rotate requests + status only (WARP keys stay on the warp volume)
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     logging:
@@ -29,10 +32,15 @@ services:
     container_name: stackchan-warp
     restart: unless-stopped
     mem_limit: 64m
+    environment:
+      TZ: Europe/London
+      WARP_MIN_INTERVAL: "600"  # seconds between rotate attempts
+      WARP_MAX_PER_DAY: "6"     # successful rotates per Europe/London day
     read_only: true
     tmpfs: ["/tmp:uid=1000,gid=1000"]  # holds the generated wireproxy config (it contains the key)
     volumes:
       - warp:/config  # the WARP account (registered once, never committed)
+      - warp-ctl:/ctl  # trigger files + status.json (no keys)
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     logging:
@@ -46,3 +54,5 @@ volumes:
     name: stackchan-bookmarks
   warp:
     name: stackchan-warp
+  warp-ctl:
+    name: stackchan-warp-ctl

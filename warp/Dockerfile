@@ -12,7 +12,7 @@ RUN apk add --no-cache ca-certificates curl \
  && echo "${WIREPROXY_SHA256}  /tmp/wp.tgz" | sha256sum -c - \
  && tar -xzf /tmp/wp.tgz -C /usr/local/bin wireproxy && rm /tmp/wp.tgz \
  && chmod 755 /usr/local/bin/wgcf /usr/local/bin/wireproxy \
- && adduser -D -u 1000 warp && mkdir /config && chown warp:warp /config
+ && adduser -D -u 1000 warp && mkdir /config /ctl && chown warp:warp /config /ctl
 COPY entrypoint.sh /entrypoint.sh
 USER warp
 WORKDIR /config

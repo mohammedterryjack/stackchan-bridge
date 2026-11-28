@@ -23,6 +23,7 @@ from youtube_transcript_api import (
 from youtube_transcript_api.proxies import GenericProxyConfig
 
 import stackchan_http as sh
+import warp_ctl
 from mcp_tool_log import get_logger, logged, note
 
 log = get_logger("YOUTUBE_VIDEO")
@@ -46,6 +47,71 @@ def _proxy() -> str:
 
 def _cap() -> tuple[str, str, str]:
     return (WARP_KEY, WARP_LABEL, WARP_PHRASE) if _proxy() else (CAP_KEY, CAP_LABEL, CAP_PHRASE)
+
+
+RETRY_NEED_S = 3.0  # seconds a caption retry needs after a finished rotation
+ROTATE_POLL_S = 2.0
+
+
+def _gate() -> None:
+    """Rotating: say so at once (don't pile a 30 minute cooldown on a new address). Otherwise honour the cooldown."""
+    if _proxy() and warp_ctl.status().get("state") == "rotating":
+        raise RuntimeError(warp_ctl.SWITCH_PHRASE)
+    sh.check_cooldown(*_cap())
+
+
+def _fetch(vid: str, language: str | None, proxy: str) -> dict:
+    api = YouTubeTranscriptApi(http_client=_TimeoutSession(),
+                               proxy_config=GenericProxyConfig(http_url=proxy, https_url=proxy) if proxy else None)
+    tl = api.list(vid)
+    tracks = list(tl)
+    if not tracks:
+        raise RuntimeError(f"Video {vid} has no captions, so there is no transcript to read.")
+    if language:
+        code = language.strip().lower()
+        pick = next((t for t in tracks if t.language_code.lower() == code), None)
+        if not pick:
+            raise RuntimeError(f"Video {vid} has no '{code}' captions; it has: " + ", ".join(
+                f"{t.language_code}{' (automatic)' if t.is_generated else ''}" for t in tracks) + ".")
+    else:
+        pick = next((t for t in tracks if not t.is_generated), tracks[0])
+    snips = pick.fetch()
+    rows = [[round(s.start, 1), s.text] for s in snips]
+    if not rows:
+        raise RuntimeError(f"Video {vid} has an empty caption track.")
+    return {"lang": pick.language_code, "auto": bool(pick.is_generated), "rows": rows,
+            "all": [t.language_code for t in tracks]}
+
+
+def _rotate_and_maybe_retry(vid: str, language: str | None, proxy: str, e: Exception, end: float) -> dict:
+    """YouTube blocked the current WARP address: ask the warp container for a fresh account (no docker socket,
+    no silent fallback to the home IP). Retry once only if the remaining budget can cover it; otherwise say
+    we're switching and to try again shortly. A refused or failed rotation starts the 30 minute WARP cooldown."""
+    why = type(e).__name__
+    since = time.time()
+    st = warp_ctl.request(why)
+    log.warning(f"WARP rotate requested why={why} result={st}")
+    if st in ("started", "in-flight"):
+        left = end - time.monotonic()
+        if left > RETRY_NEED_S and warp_ctl.wait_ready(min(end - RETRY_NEED_S, time.monotonic() + ROTATE_POLL_S), since):
+            log.warning("WARP rotate ready; retrying the caption download once")
+            try:
+                return _fetch(vid, language, proxy)
+            except (IpBlocked, RequestBlocked):
+                raise RuntimeError(warp_ctl.SWITCH_PHRASE) from None
+            except RuntimeError:
+                raise
+            except Exception as e2:  # noqa: BLE001
+                raise _error(vid, e2) from None
+        raise RuntimeError(warp_ctl.SWITCH_PHRASE)
+    extra = ("a fresh address was already tried recently" if st == "too-soon"
+             else "today's limit of 6 fresh WARP addresses is used up" if st == "daily-cap"
+             else f"switching to a fresh one failed ({st}). There is no direct fallback. "
+                  "Ask Mo to run make warp-rotate if it keeps failing")
+    phrase = (f"{WARP_PHRASE}, and {extra}" if st in ("too-soon", "daily-cap")
+              else f"YouTube blocked this WARP address, and {extra}")
+    raise sh.start_cooldown(WARP_KEY, CAP_COOLDOWN_S, f"{why} on the caption download ({st})",
+                            WARP_LABEL, phrase=phrase)
 _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="yt")
 _ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
@@ -130,34 +196,18 @@ def _error(vid: str, e: Exception) -> RuntimeError:
 
 def _download(vid: str, language: str | None) -> dict:
     key, label, phrase = _cap()
-    sh.check_cooldown(key, label, phrase)
-    sh.pace(key, sh.PROFILES[CAP_KEY].min_gap, sh.PROFILES[CAP_KEY].jitter, time.monotonic() + BUDGET_S, label)
+    end = time.monotonic() + BUDGET_S
+    _gate()
+    sh.pace(key, sh.PROFILES[CAP_KEY].min_gap, sh.PROFILES[CAP_KEY].jitter, end, label)
     proxy = _proxy()
-    api = YouTubeTranscriptApi(http_client=_TimeoutSession(),
-                               proxy_config=GenericProxyConfig(http_url=proxy, https_url=proxy) if proxy else None)
     try:
-        tl = api.list(vid)
-        tracks = list(tl)
-        if not tracks:
-            raise RuntimeError(f"Video {vid} has no captions, so there is no transcript to read.")
-        if language:
-            code = language.strip().lower()
-            pick = next((t for t in tracks if t.language_code.lower() == code), None)
-            if not pick:
-                raise RuntimeError(f"Video {vid} has no '{code}' captions; it has: " + ", ".join(
-                    f"{t.language_code}{' (automatic)' if t.is_generated else ''}" for t in tracks) + ".")
-        else:
-            pick = next((t for t in tracks if not t.is_generated), tracks[0])
-        snips = pick.fetch()
+        return _fetch(vid, language, proxy)
     except RuntimeError:
         raise
     except Exception as e:  # noqa: BLE001 - mapped to one spoken error
+        if _proxy() and isinstance(e, (IpBlocked, RequestBlocked)):
+            return _rotate_and_maybe_retry(vid, language, proxy, e, end)
         raise _error(vid, e) from None
-    rows = [[round(s.start, 1), s.text] for s in snips]
-    if not rows:
-        raise RuntimeError(f"Video {vid} has an empty caption track.")
-    return {"lang": pick.language_code, "auto": bool(pick.is_generated), "rows": rows,
-            "all": [t.language_code for t in tracks]}
 
 
 def _evict() -> None:
@@ -172,7 +222,7 @@ def _load(vid: str, language: str | None) -> dict:
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             return json.load(f)
-    sh.check_cooldown(*_cap())  # blocked: say so at once, send nothing
+    _gate()  # blocked or mid-rotation: say so at once, send nothing
     t0 = time.monotonic()
     data, (data["title"], data["channel"]) = _both(vid, language)
     tmp = path + ".tmp"
