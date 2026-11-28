@@ -1,0 +1,3 @@
+# opt-in (make test-youtube): live caption downloads from YouTube, kept out of make test so it never trips (or runs into) YouTube's caption rate limit
+stackchan|youtube_video|{"video":"BB1OS9zrDDo","_expect":"Opening"}
+stackchan|youtube_video|{"video":"https://youtu.be/BB1OS9zrDDo","part":2,"_expect":"Part 2"}

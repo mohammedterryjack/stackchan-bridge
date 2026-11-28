@@ -2,19 +2,16 @@
 from __future__ import annotations
 
 import math
-import threading
 import time
-from collections import OrderedDict
 
-import httpx
+import stackchan_http as sh
 from app import mcp
 
 NOMINATIM = "https://nominatim.openstreetmap.org"
 OSRM = "https://router.project-osrm.org/route/v1/driving/{a};{b}"
-UA = {"User-Agent": "stackchan-bridge/1.0 (github.com/mohammedterryjack/stackchan-bridge)", "Accept-Language": "en"}
+LANG = {"Accept-Language": "en"}
 HTTP_TIMEOUT_S = 5.0
 MAX_LIMIT = 5
-CACHE_SIZE = 64
 
 # Spoken kind -> Nominatim search phrase (searched inside a box around the place).
 KINDS = {k: k for k in ("cafe", "restaurant", "fast food", "pub", "mosque", "church", "pharmacy", "hospital",
@@ -26,35 +23,11 @@ ALIASES = {"coffee": "cafe", "masjid": "mosque", "chemist": "pharmacy", "petrol"
            "railway station": "station", "toilet": "toilets", "shop": "supermarket"}
 RADIUS_KM = 3.0
 
-_nom_lock = threading.Lock()
-_nom_last = 0.0
-_cache_lock = threading.Lock()
-_cache: "OrderedDict[tuple, list]" = OrderedDict()
-
-
 def _nominatim(path: str, params: dict) -> list | dict:
-    """Nominatim usage policy: max 1 request per second, identifying User-Agent."""
-    global _nom_last
-    key = (path, tuple(sorted(params.items())))
-    with _cache_lock:
-        if key in _cache:
-            _cache.move_to_end(key)
-            return _cache[key]
-    with _nom_lock:
-        wait = 1.0 - (time.time() - _nom_last)
-        if wait > 0:
-            time.sleep(wait)
-        try:
-            r = httpx.get(f"{NOMINATIM}/{path}", params={**params, "format": "jsonv2"}, headers=UA, timeout=HTTP_TIMEOUT_S)
-        finally:
-            _nom_last = time.time()
-    r.raise_for_status()
-    data = r.json()
-    with _cache_lock:
-        _cache[key] = data
-        while len(_cache) > CACHE_SIZE:
-            _cache.popitem(last=False)
-    return data
+    """Nominatim usage policy: max 1 request per second (paced across processes by stackchan_http), identifying
+    User-Agent (never a browser one), results cached a week on disk."""
+    return sh.get(f"{NOMINATIM}/{path}", params={**params, "format": "jsonv2"}, headers=LANG, profile="nominatim",
+                  deadline=time.monotonic() + HTTP_TIMEOUT_S).json()
 
 
 def _short(p: dict) -> str:
@@ -139,10 +112,8 @@ def map_nearby(place: str, kind: str, limit: int = 3) -> str:
 def map_distance(origin: str, destination: str) -> str:
     """Road distance and rough driving time between two places."""
     a, b = _locate(origin), _locate(destination)
-    r = httpx.get(OSRM.format(a=f"{a['lon']},{a['lat']}", b=f"{b['lon']},{b['lat']}"),
-                  params={"overview": "false"}, headers=UA, timeout=HTTP_TIMEOUT_S)
-    r.raise_for_status()
-    j = r.json()
+    j = sh.get(OSRM.format(a=f"{a['lon']},{a['lat']}", b=f"{b['lon']},{b['lat']}"), params={"overview": "false"},
+               headers=LANG, ttl=86400, deadline=time.monotonic() + HTTP_TIMEOUT_S).json()
     if j.get("code") != "Ok" or not j.get("routes"):
         raise ValueError(f"No road route between {_short(a)} and {_short(b)}.")
     rt = j["routes"][0]

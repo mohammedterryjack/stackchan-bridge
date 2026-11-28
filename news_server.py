@@ -1,11 +1,12 @@
 """Compact news MCP server: Google News / Al Jazeera / DW / Real News / Reuters headlines, Simon Willison's blog, security news feeds."""
+import contextvars
 import html
 import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 
-import httpx
+import stackchan_http as sh
 from app import mcp
 
 TOP_FEEDS = [
@@ -27,9 +28,9 @@ ATOM = "{http://www.w3.org/2005/Atom}"
 RSS1 = "{http://purl.org/rss/1.0/}"
 MAX_LIMIT = 10
 SUMMARY_CHARS = 100
-TIMEOUT = httpx.Timeout(connect=3, read=5, write=3, pool=3)
-CACHE_TTL = 300  # seconds; successful fetches only, never served past TTL
-_cache: dict[str, tuple[float, ET.Element]] = {}
+CACHE_TTL = 300  # seconds on disk (stackchan_http); an older copy is only ever shown with an explicit note
+CALL_BUDGET_S = 6.5  # all feeds of one call together (mcp_pipe kills a call at 8 s)
+_deadline: "contextvars.ContextVar[float | None]" = contextvars.ContextVar("news_deadline", default=None)
 
 
 def _clean(text: str) -> str:
@@ -44,14 +45,9 @@ def _check_limit(limit: int) -> None:
 
 
 def _fetch(url: str) -> ET.Element:
-    hit = _cache.get(url)
-    if hit and time.monotonic() - hit[0] < CACHE_TTL:
-        return hit[1]
-    resp = httpx.get(url, timeout=TIMEOUT, follow_redirects=True, headers={"User-Agent": "stackchan-news/1.0"})
-    resp.raise_for_status()
-    root = ET.fromstring(resp.content)
-    _cache[url] = (time.monotonic(), root)
-    return root
+    resp = sh.get(url, ua="stackchan-news/1.0", ttl=CACHE_TTL, allow_stale=True,
+                  deadline=_deadline.get() or time.monotonic() + CALL_BUDGET_S)
+    return ET.fromstring(resp.content)
 
 
 def _entries(root: ET.Element) -> list[dict]:
@@ -113,6 +109,13 @@ def _source_feed(source: str) -> tuple[str, str]:
 @mcp.tool(name="news_headlines", description="News headlines: top world news, a topic search, or one source (simon willison for AI blog posts; krebs, schneier, lwn or 2600 for security news).")
 def news_headlines(topic: str | None = None, source: str | None = None, limit: int = 5) -> str:
     _check_limit(limit)
+    _deadline.set(time.monotonic() + CALL_BUDGET_S)
+    with sh.stale_notes() as stale:
+        out = _headlines(topic, source, limit)
+    return "\n".join([*dict.fromkeys(stale), out])
+
+
+def _headlines(topic: str | None, source: str | None, limit: int) -> str:
     topic = (topic or "").strip()
     if source and source.strip():
         if topic:

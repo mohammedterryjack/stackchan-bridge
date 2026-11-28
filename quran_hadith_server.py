@@ -5,7 +5,9 @@ import random
 import urllib.parse
 import re
 
-import httpx
+import time
+
+import stackchan_http as sh
 from app import mcp
 
 import bookmarks
@@ -15,7 +17,8 @@ HADITH = "https://cdn.jsdelivr.net/gh/fawazahmed0/hadith-api@1/editions"
 EN, AR = "en.sahih", "quran-simple-clean"
 MAX_AYAT = 5
 MAX_CHARS = 1000
-TIMEOUT = httpx.Timeout(connect=3, read=5, write=3, pool=3)
+CALL_BUDGET_S = 5.0
+TEXT_TTL = 86400  # the texts do not change: cached a day on disk
 # collection -> (spoken name, last hadith number)
 COLLECTIONS = {
     "bukhari": ("Sahih al-Bukhari", 7563), "muslim": ("Sahih Muslim", 7563),
@@ -29,9 +32,7 @@ _surahs: list[dict] = []
 
 
 def _get(url: str) -> dict:
-    r = httpx.get(url, timeout=TIMEOUT, follow_redirects=True, headers={"User-Agent": "stackchan-quran/1.0"})
-    r.raise_for_status()
-    return r.json()
+    return sh.get(url, ua="stackchan-quran/1.0", ttl=TEXT_TTL, deadline=time.monotonic() + CALL_BUDGET_S).json()
 
 
 def _norm(s: str) -> str:
@@ -128,10 +129,10 @@ def quran_search(query: str, limit: int = 3) -> str:
         raise ValueError("query required")
     if not 1 <= limit <= 5:
         raise ValueError("limit must be 1..5")
-    r = httpx.get(f"{QURAN}/search/{urllib.parse.quote(q)}/all/{EN}", timeout=TIMEOUT)
+    r = sh.get(f"{QURAN}/search/{urllib.parse.quote(q)}/all/{EN}", ua="stackchan-quran/1.0", ttl=TEXT_TTL, ok_status=(404,),
+               deadline=time.monotonic() + CALL_BUDGET_S)
     if r.status_code == 404:
         return f"No Quran verses found for {q!r}."
-    r.raise_for_status()
     d = r.json()["data"]
     lines = [f"{d['count']} verses mention {q!r}. First {min(limit, d['count'])}:"]
     for m in d["matches"][:limit]:

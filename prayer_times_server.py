@@ -4,16 +4,14 @@ No default location: city and country are required. Default method: Moonsighting
 (Aladhan method 15) — commonly used for UK timings.
 """
 import re
-import threading
 import time
-from collections import OrderedDict
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-import httpx
+import stackchan_http as sh
 from app import mcp
 
-TIMEOUT = httpx.Timeout(connect=3, read=5, write=3, pool=3)
+CALL_BUDGET_S = 5.0
 NO_LOC = "No location given. Ask the user which city and country they are in."
 # Moonsighting Committee Worldwide — common for UK; Aladhan id 15
 DEFAULT_METHOD = 15
@@ -21,37 +19,17 @@ DEFAULT_METHOD_NAME = "Moonsighting Committee Worldwide"
 PRAYER_ORDER = ("Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha")
 # next_prayer skips Sunrise (not a salah)
 SALAH_ORDER = ("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha")
-UA = {"User-Agent": "stackchan-bridge/1.0 (github.com/mohammedterryjack/stackchan-bridge)", "Accept-Language": "en"}
+LANG = {"Accept-Language": "en"}
 BAD_DATE = "Date must be today, tomorrow, or YYYY-MM-DD."
-_geo_lock = threading.Lock()
-_geo_last = 0.0
-_geo_cache: "OrderedDict[tuple, tuple[float, float]]" = OrderedDict()
 
 
 def _geocode(city: str, country: str) -> tuple[float, float]:
-    """Nominatim lookup: 1 request/second, identifying User-Agent, 64-entry in-memory cache."""
-    global _geo_last
-    key = (city.lower(), country.lower())
-    with _geo_lock:
-        if key in _geo_cache:
-            _geo_cache.move_to_end(key)
-            return _geo_cache[key]
-        wait = 1.0 - (time.monotonic() - _geo_last)
-        if wait > 0:
-            time.sleep(wait)
-        try:
-            r = httpx.get("https://nominatim.openstreetmap.org/search", params={"q": f"{city}, {country}", "format": "jsonv2", "limit": 1}, headers=UA, timeout=TIMEOUT)
-        finally:
-            _geo_last = time.monotonic()
-        r.raise_for_status()
-        hits = r.json()
-        if not hits:
-            raise ValueError(f"I couldn't find {city}, {country}. Ask the user to check the city name.")
-        ll = (float(hits[0]["lat"]), float(hits[0]["lon"]))
-        _geo_cache[key] = ll
-        if len(_geo_cache) > 64:
-            _geo_cache.popitem(last=False)
-        return ll
+    """Nominatim lookup: 1 request/second (paced across processes), identifying User-Agent, cached a week on disk."""
+    hits = sh.get("https://nominatim.openstreetmap.org/search", params={"q": f"{city}, {country}", "format": "jsonv2", "limit": 1},
+                  headers=LANG, profile="nominatim", deadline=time.monotonic() + CALL_BUDGET_S).json()
+    if not hits:
+        raise ValueError(f"I couldn't find {city}, {country}. Ask the user to check the city name.")
+    return float(hits[0]["lat"]), float(hits[0]["lon"])
 
 
 def _parse_hhmm(s: str) -> tuple[int, int]:
@@ -66,9 +44,7 @@ def _fetch_timings(date_str: str, city: str, country: str, method: int) -> dict:
     lat, lon = _geocode(city, country)
     url = f"https://api.aladhan.com/v1/timings/{date_str}"
     params = {"latitude": lat, "longitude": lon, "method": method}
-    resp = httpx.get(url, params=params, timeout=TIMEOUT, follow_redirects=True)
-    resp.raise_for_status()
-    body = resp.json()
+    body = sh.get(url, params=params, ttl=6 * 3600, deadline=time.monotonic() + CALL_BUDGET_S).json()
     if body.get("code") != 200:
         raise RuntimeError(f"Aladhan error code={body.get('code')} status={body.get('status')}")
     data = body.get("data") or {}

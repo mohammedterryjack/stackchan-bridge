@@ -137,5 +137,3 @@ stackchan|bridge_logs|{"minutes":60,"errors_only":false}
 # YouTube contents (generic, any link) and the teacher Telegram channels
 stackchan|ahmed_saad_updates|{"limit":3}
 stackchan|ahmed_saad_updates|{"index":1}
-stackchan|youtube_video|{"video":"BB1OS9zrDDo","_expect":"Opening"}
-stackchan|youtube_video|{"video":"https://youtu.be/BB1OS9zrDDo","part":2,"_expect":"Part 2"}

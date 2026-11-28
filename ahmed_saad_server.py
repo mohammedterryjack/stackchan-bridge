@@ -52,14 +52,16 @@ def _parts(text: str) -> list[str]:
     "No index = the list; index=N reads post N in parts (part=2...). YouTube links come back as ids: open them with youtube_video."))
 @logged(log)
 def ahmed_saad_updates(index: int | None = None, limit: int = 5, part: int = 1) -> str:
-    items = _newest_first()
+    with tg.stale_notes() as stale:
+        items = _newest_first()
+    stale = list(dict.fromkeys(stale))
     if index is None:
         if not 1 <= int(limit) <= MAX_LIMIT:
             raise ValueError(f"limit must be between 1 and {MAX_LIMIT}")
         items = items[: int(limit)]
         tg.name_bare_videos(items)
         note(*[it["link"] for it in items])
-        lines = [f"{LABEL}, latest posts, newest first:"]
+        lines = [f"{LABEL}, latest posts, newest first:", *stale]
         for i, it in enumerate(items, 1):
             t = it["title"] if len(it["title"]) <= 90 else it["title"][:90].rsplit(" ", 1)[0] + "..."
             vid = f" [video {it['videos'][0]}]" if it["videos"] else ""
@@ -81,4 +83,4 @@ def ahmed_saad_updates(index: int | None = None, limit: int = 5, part: int = 1) 
     note(item["link"])
     tail = tg.videos_note(item)
     more = f"ahmed_saad_updates(index={i}, part={p + 1})" if p < len(parts) else "end of post"
-    return "\n".join(x for x in [f"{LABEL}. [{item['date']}] Part {p} of {len(parts)}:", parts[p - 1], tail, f"Next: {more}"] if x)
+    return "\n".join(x for x in [*stale, f"{LABEL}. [{item['date']}] Part {p} of {len(parts)}:", parts[p - 1], tail, f"Next: {more}"] if x)

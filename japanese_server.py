@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 import time
 
-import httpx
+import stackchan_http as sh
 from app import mcp
 from hf_data import HFTable
 
@@ -17,8 +17,7 @@ from mcp_tool_log import get_logger, logged, note
 REPO = "MTerryJack/japanese-phrases"
 MIN_ROWS = 100_000
 JISHO = "https://jisho.org/api/v1/search/words"
-TIMEOUT = httpx.Timeout(connect=4, read=6, write=4, pool=4)
-CACHE_TTL, CACHE_MAX = 900, 200
+CACHE_TTL = 900
 MAX_LIMIT = 5
 LEVELS = ("beginner", "intermediate")
 U = "Japanese lessons, replies in romaji: say the English, then 'In Japanese:' and the romaji."
@@ -39,7 +38,6 @@ def _check(q) -> None:
 
 
 _q = HFTable(REPO, "Japanese phrases", {"t": "SELECT id, english, romaji, topic, level, lower(english) AS le FROM {src}"}, on_ready=_check).q
-_cache: dict[str, tuple[float, list]] = {}
 
 
 def _say(english: str, romaji: str) -> str:
@@ -126,17 +124,10 @@ def japanese_phrase(query: str | None = None, topic: str | None = None, level: s
 
 
 def _jisho(keyword: str) -> list:
-    hit = _cache.get(keyword)
-    if hit and time.monotonic() - hit[0] < CACHE_TTL:
-        return hit[1]
-    r = httpx.get(JISHO, params={"keyword": keyword}, timeout=TIMEOUT, headers={"User-Agent": "stackchan-japanese/1.0"})
-    r.raise_for_status()
-    data = r.json().get("data")
+    data = sh.get(JISHO, params={"keyword": keyword}, ua="stackchan-japanese/1.0", ttl=CACHE_TTL,
+                  deadline=time.monotonic() + 6).json().get("data")
     if not isinstance(data, list):
         raise RuntimeError("jisho.org returned unexpected data")
-    if len(_cache) >= CACHE_MAX:
-        _cache.pop(next(iter(_cache)))
-    _cache[keyword] = (time.monotonic(), data)
     return data
 
 

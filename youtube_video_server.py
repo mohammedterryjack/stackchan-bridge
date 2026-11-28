@@ -14,14 +14,15 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 
-import httpx
 import requests
 from app import mcp
 from youtube_transcript_api import (
     AgeRestricted, CouldNotRetrieveTranscript, InvalidVideoId, IpBlocked, NoTranscriptFound, PoTokenRequired,
     RequestBlocked, TranscriptsDisabled, VideoUnavailable, VideoUnplayable, YouTubeRequestFailed, YouTubeTranscriptApi,
 )
+from youtube_transcript_api.proxies import GenericProxyConfig
 
+import stackchan_http as sh
 from mcp_tool_log import get_logger, logged, note
 
 log = get_logger("YOUTUBE_VIDEO")
@@ -30,6 +31,9 @@ BUDGET_S = 6.5
 PART_CHARS = 700
 CACHE_DIR = os.environ.get("YT_CACHE_DIR", "/data/bookmarks/yt-cache")
 CACHE_KEEP = 40
+CAP_KEY, CAP_LABEL = "youtube-captions", "YouTube captions"  # shared cooldown + pacing key in stackchan_http
+CAP_COOLDOWN_S = 30 * 60
+CAP_PHRASE = "YouTube is blocking caption requests from this network right now"
 _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="yt")
 _ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
@@ -74,22 +78,22 @@ def _both(vid: str, language: str | None) -> tuple[dict, tuple[str, str]]:
 
 
 def oembed(vid: str) -> tuple[str, str]:
-    """(title, channel) from YouTube's oEmbed endpoint."""
+    """(title, channel) from YouTube's oEmbed endpoint (cached a day on disk by stackchan_http)."""
     try:
-        r = httpx.get("https://www.youtube.com/oembed", params={"url": f"https://www.youtube.com/watch?v={vid}", "format": "json"},
-                      timeout=httpx.Timeout(connect=3, read=4, write=3, pool=3), headers={"User-Agent": "Mozilla/5.0"})
-    except httpx.HTTPError as e:
-        raise RuntimeError(f"couldn't reach YouTube for video {vid} ({type(e).__name__})") from None
+        r = sh.get("https://www.youtube.com/oembed", params={"url": f"https://www.youtube.com/watch?v={vid}", "format": "json"},
+                   profile="youtube", ttl=86400, deadline=time.monotonic() + 4, ok_status=(401, 403, 404))
+    except sh.HttpError as e:
+        raise RuntimeError(str(e)) from None
     if r.status_code in (401, 403, 404):
         raise RuntimeError(f"YouTube has no public page for video {vid} (private, removed, or not allowed to be looked up)")
-    r.raise_for_status()
     d = r.json()
     return str(d.get("title") or "").strip(), str(d.get("author_name") or "").strip()
 
 
 def _error(vid: str, e: Exception) -> RuntimeError:
     if isinstance(e, (IpBlocked, RequestBlocked)):
-        return RuntimeError("YouTube is blocking caption requests from this network right now; try again later.")
+        # an IP-based limit: no header trick fixes it, and every retry can extend it, so nothing is sent for 30 minutes
+        return sh.start_cooldown(CAP_KEY, CAP_COOLDOWN_S, f"{type(e).__name__} on the caption download", CAP_LABEL, phrase=CAP_PHRASE)
     if isinstance(e, TranscriptsDisabled):
         return RuntimeError(f"Video {vid} has captions turned off, so there is no transcript to read.")
     if isinstance(e, NoTranscriptFound):
@@ -108,7 +112,11 @@ def _error(vid: str, e: Exception) -> RuntimeError:
 
 
 def _download(vid: str, language: str | None) -> dict:
-    api = YouTubeTranscriptApi(http_client=_TimeoutSession())
+    sh.check_cooldown(CAP_KEY, CAP_LABEL, CAP_PHRASE)
+    sh.pace(CAP_KEY, sh.PROFILES[CAP_KEY].min_gap, sh.PROFILES[CAP_KEY].jitter, time.monotonic() + BUDGET_S, CAP_LABEL)
+    proxy = os.environ.get("YT_PROXY_URL", "").strip()  # optional, unset by default: a rotating residential proxy for captions only
+    api = YouTubeTranscriptApi(http_client=_TimeoutSession(),
+                               proxy_config=GenericProxyConfig(http_url=proxy, https_url=proxy) if proxy else None)
     try:
         tl = api.list(vid)
         tracks = list(tl)
@@ -146,6 +154,7 @@ def _load(vid: str, language: str | None) -> dict:
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             return json.load(f)
+    sh.check_cooldown(CAP_KEY, CAP_LABEL, CAP_PHRASE)  # blocked: say so at once, send nothing
     t0 = time.monotonic()
     data, (data["title"], data["channel"]) = _both(vid, language)
     tmp = path + ".tmp"

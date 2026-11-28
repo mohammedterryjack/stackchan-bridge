@@ -8,7 +8,7 @@ import re
 import time
 import urllib.parse
 
-import httpx
+import stackchan_http as sh
 from app import mcp
 
 from mcp_tool_log import get_logger, logged, note
@@ -16,29 +16,19 @@ from mcp_tool_log import get_logger, logged, note
 log = get_logger("RECIPES")
 
 BASE = "https://www.themealdb.com/api/json/v1/1/"
-TIMEOUT = httpx.Timeout(connect=4, read=6, write=4, pool=4)
 CACHE_TTL = 600
-CACHE_MAX = 200
 PART_CHARS = 700
 LIST_MAX = 8
 U = "Recipes (TheMealDB):"
 
-_cache: dict[str, tuple[float, dict]] = {}
 
 
 def _api(path: str, **params: str) -> dict:
     url = BASE + path + ("?" + urllib.parse.urlencode(params) if params else "")
-    hit = _cache.get(url)
-    if hit and time.monotonic() - hit[0] < CACHE_TTL and path != "random.php":
-        return hit[1]
-    r = httpx.get(url, timeout=TIMEOUT, headers={"User-Agent": "stackchan-recipes/1.0"})
-    r.raise_for_status()
-    data = r.json()
+    data = sh.get(url, ua="stackchan-recipes/1.0", ttl=0 if path == "random.php" else CACHE_TTL,
+                  deadline=time.monotonic() + 6).json()
     if not isinstance(data, dict):
         raise RuntimeError(f"TheMealDB returned unexpected data for {path}")
-    if len(_cache) >= CACHE_MAX:
-        _cache.pop(next(iter(_cache)))
-    _cache[url] = (time.monotonic(), data)
     return data
 
 

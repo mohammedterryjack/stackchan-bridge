@@ -4,10 +4,10 @@ from __future__ import annotations
 import html
 import random
 import re
+import time
 import urllib.parse
-from collections import OrderedDict
 
-import httpx
+import stackchan_http as sh
 from app import mcp
 
 import bookmarks
@@ -15,10 +15,9 @@ import bookmarks
 API = "https://www.sefaria.org/api"
 MAX_VERSES = 8
 MAX_CHARS = 1000
-TIMEOUT = httpx.Timeout(connect=3, read=5, write=3, pool=3)
-HDR = {"User-Agent": "stackchan-tanakh/1.0"}
-CACHE_MAX = 64
-_cache: OrderedDict[str, dict] = OrderedDict()
+UA = "stackchan-tanakh/1.0"
+CALL_BUDGET_S = 5.0
+TEXT_TTL = 86400  # chapters do not change: cached a day on disk
 
 
 def _clean(t: str) -> str:
@@ -35,13 +34,8 @@ def _chapter(book: str, chapter: int) -> dict:
         raise ValueError("book required, e.g. Genesis or Psalms")
     if int(chapter) < 1:
         raise ValueError("chapter must be 1 or more")
-    key = f"{b.lower()}|{int(chapter)}"
-    if key in _cache:
-        _cache.move_to_end(key)
-        return _cache[key]
-    r = httpx.get(f"{API}/v3/texts/{urllib.parse.quote(f'{b} {int(chapter)}')}?version=english&return_format=text_only", timeout=TIMEOUT, headers=HDR)
-    if r.status_code >= 500:
-        r.raise_for_status()
+    r = sh.get(f"{API}/v3/texts/{urllib.parse.quote(f'{b} {int(chapter)}')}?version=english&return_format=text_only", ua=UA,
+               ttl=TEXT_TTL, ok_status=range(400, 500), deadline=time.monotonic() + CALL_BUDGET_S)
     d = r.json()
     if "error" in d:
         raise ValueError(f"unknown book or chapter: {b} {chapter}")
@@ -57,9 +51,6 @@ def _chapter(book: str, chapter: int) -> dict:
     if str(sec[0]) != str(int(chapter)):
         raise ValueError(f"{d.get('book', b)} has no chapter {chapter}")
     out = {"book": d.get("book", b), "verses": [_clean(t) for t in text], "chapter": int(chapter)}
-    _cache[key] = out
-    while len(_cache) > CACHE_MAX:
-        _cache.popitem(last=False)
     return out
 
 
@@ -140,8 +131,7 @@ def tanakh_search(query: str, limit: int = 3) -> str:
     if not 1 <= int(limit) <= 5:
         raise ValueError("limit must be 1..5")
     body = {"query": q, "type": "text", "size": 30, "filters": ["Tanakh"], "filter_fields": ["path"], "field": "naive_lemmatizer"}
-    r = httpx.post(f"{API}/search-wrapper", json=body, timeout=TIMEOUT, headers=HDR)
-    r.raise_for_status()
+    r = sh.post(f"{API}/search-wrapper", json=body, ua=UA, ttl=TEXT_TTL, deadline=time.monotonic() + CALL_BUDGET_S, retries=1)
     hits = r.json()["hits"]["hits"]
     seen, lines = set(), []
     for h in hits:

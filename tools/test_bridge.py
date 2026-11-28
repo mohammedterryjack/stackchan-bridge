@@ -4,11 +4,14 @@
 2. mcp_pipe: a tools/call that arrives while the child respawns after a deadline waits for it and is answered,
    on the same WebSocket (fake Xiaozhi + stub child); a send on a closed socket does not raise;
 3. bridge_logs redacts the endpoint, URL queries, tokens and secret env values;
-4. youtube_video (link shapes, overview/parts, disk cache, time budget, spoken errors) and the Telegram reader's YouTube ids.
+4. youtube_video (link shapes, overview/parts, disk cache, time budget, spoken errors) and the Telegram reader's YouTube ids;
+5. stackchan_http against a local server: per-profile headers, 503 retry inside the budget, 429 + Retry-After cooldown
+   persisted and sending nothing, disk cache (TTL, size cap), no silent stale copies (spoken error, or an explicit
+   note), pacing, anonymous cookie jar (login cookies refused, off switch), size cap, and the caption cooldown.
 Never prints secrets: a leak is reported by number only."""
 import os, sys, json, time, socket, threading, asyncio, tempfile
 T = tempfile.mkdtemp(prefix="sc-test-", dir="/tmp")
-os.environ.update(DDG_STATE_FILE=f"{T}/ddg.json", BRIDGE_LOG_FILE=f"{T}/bridge.log", MCP_TOOL_DEADLINE_S="4",
+os.environ.update(STACKCHAN_HTTP_DIR=f"{T}/http", BRIDGE_LOG_FILE=f"{T}/bridge.log", MCP_TOOL_DEADLINE_S="4",
                   MCP_CONFIG=f"{T}/mcp_config.json", BOOKMARKS_FILE="/data/bookmarks/smoke-test.json", STACKCHAN_WARM="none")
 sys.path.insert(0, "/app")
 FAILS = []
@@ -201,6 +204,129 @@ check("telegram reader pulls YouTube ids out and keeps links unspoken",
       len(got) == 1 and sorted(got[0]["videos"]) == ["BB1OS9zrDDo", "svUxhJzV3Ow"] and "youtu" not in got[0]["body"] and "(YouTube video)" in got[0]["body"], str(got[0]["videos"]) if got else "no posts")
 import ahmed_saad_server as AS, habib_omar_server as HB
 check("teacher tools registered", all(hasattr(m, n) for m, n in ((AS, "ahmed_saad_updates"), (HB, "habib_omar_latest"), (HB, "habib_omar_read"))))
+
+# ---- 5. stackchan_http (local server only: nothing here touches the internet or the live cooldowns)
+import http.server, glob
+import stackchan_http as sh
+sh.DIR = f"{T}/http-unit"
+HITS = {}
+FEED = b'<?xml version="1.0"?><rss version="2.0"><channel><title>t</title>' + b"".join(
+    f"<item><title>Headline number {i}</title><link>http://x/{i}</link><description>d{i}</description></item>".encode() for i in range(4)) + b"</channel></rss>"
+
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def reply(self, body, code=200, extra=(), ctype="text/plain; charset=utf-8"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(body)))
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers(); self.wfile.write(body)
+
+    def do_GET(self):
+        p = self.path.split("?")[0]
+        HITS[p] = HITS.get(p, 0) + 1
+        if p == "/ua":
+            self.reply(json.dumps({k.lower(): v for k, v in self.headers.items()}).encode())
+        elif p == "/flaky":
+            self.reply(b"x", 503) if HITS[p] == 1 else self.reply(b"recovered")
+        elif p == "/always503":
+            self.reply(b"x", 503)
+        elif p == "/429":
+            self.reply(b"slow down", 429, [("Retry-After", "120")])
+        elif p == "/cookie":
+            self.send_response(200); self.send_header("Set-Cookie", "VISITOR=abc; Path=/"); self.send_header("Set-Cookie", "SID=loggedin; Path=/")
+            self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
+        elif p == "/echo-cookie":
+            self.reply((self.headers.get("Cookie") or "none").encode())
+        elif p == "/big":
+            self.reply(b"z" * 5000)
+        elif p == "/feed":
+            self.reply(FEED, ctype="application/rss+xml")
+        else:
+            self.reply(b"hello " + p.encode())
+
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+U = f"http://127.0.0.1:{srv.server_address[1]}"
+j = lambda r: {k.lower(): v for k, v in json.loads(r.text).items()}
+check("http: honest profile sends our own User-Agent", j(sh.get(U + "/ua", ua="stackchan-test/1.0", key="t-ua1"))["user-agent"] == "stackchan-test/1.0")
+d = j(sh.get(U + "/ua", profile="youtube", key="t-ua2"))
+check("http: youtube/telegram profile presents a matched Chrome (UA + client hints)", "Chrome/" in d["user-agent"] and "sec-ch-ua" in d, d["user-agent"][:50])
+check("http: duckduckgo profile keeps the plain identifying UA", j(sh.get(U + "/ua", profile="ddg", key="t-ua3"))["user-agent"] == "stackchan-web/1.0")
+t0 = time.monotonic(); r = sh.get(U + "/flaky", key="t-flaky"); dt = time.monotonic() - t0
+check("http: a 503 is retried inside the budget and then succeeds", r.text == "recovered" and HITS["/flaky"] == 2 and dt < 3, f"{dt:.1f}s hits={HITS['/flaky']}")
+dt, _, err = timed(lambda: sh.get(U + "/always503", key="t-503", deadline=time.monotonic() + 4))
+check("http: a persistent 503 fails loudly, naming the host, within the budget", err is not None and "127.0.0.1" in err and "HTTP 503" in err and dt < 4.5, f"{dt:.1f}s: {err}")
+_, _, err = timed(lambda: sh.get(U + "/429", key="t-429"))
+n429 = HITS["/429"]
+dt, _, err2 = timed(lambda: sh.get(U + "/429", key="t-429"))
+st = json.load(open(f"{sh.DIR}/state.json"))
+check("http: 429 + Retry-After starts a persisted cooldown; the next call sends nothing and fails at once",
+      err is not None and "rate-limiting" in err and err2 is not None and "2 minutes" in err2 and HITS["/429"] == n429 and dt < 0.3 and "t-429" in st["cool"], f"{dt:.2f}s: {err2}")
+sh.get(U + "/cached", key="t-c1", ttl=60)
+r2 = sh.get(U + "/cached", key="t-c1", ttl=60)
+check("http: a repeat inside the TTL is served from disk (one request, flagged cached)", HITS["/cached"] == 1 and r2.cached and not r2.stale and glob.glob(f"{sh.DIR}/cache/*.json"))
+for f in glob.glob(f"{sh.DIR}/cache/*.json"):  # age every cached copy to 3 hours
+    e = json.load(open(f)); e["t"] -= 3 * 3600; json.dump(e, open(f, "w"))
+srv.shutdown(); srv.server_close()  # the server is now gone
+dt, _, err = timed(lambda: sh.get(U + "/cached", key="t-c2", ttl=60, deadline=time.monotonic() + 3))
+check("http: an expired copy is NEVER served silently: failure is a spoken error naming the host", err is not None and "127.0.0.1" in err and "couldn't reach" in err, f"{dt:.1f}s: {err}")
+with sh.stale_notes() as notes:
+    r3 = sh.get(U + "/cached", key="t-c3", ttl=60, deadline=time.monotonic() + 3, allow_stale=True)
+check("http: with allow_stale the copy comes back flagged, with an explicit note saying how old", r3.stale and "copy from 3 hours ago" in r3.stale_note and "could not be reached" in r3.stale_note and notes == [r3.stale_note], r3.stale_note)
+import news_server as N
+nf = getattr(N.news_headlines, "fn", N.news_headlines)
+N.SIMON_FEED = U + "/feed"
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", srv.server_address[1]), H)  # same port again, feed served once
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+fresh = nf(source="simon willison", limit=2)
+for f in glob.glob(f"{sh.DIR}/cache/*.json"):
+    e = json.load(open(f)); e["t"] -= 3600; json.dump(e, open(f, "w"))
+srv.shutdown(); srv.server_close()
+stale_out = nf(source="simon willison", limit=2)
+check("news: fresh feed has no note; an hour-old copy when the feed is down says so first", "Headline number 0" in fresh and "copy from" not in fresh
+      and stale_out.startswith("127.0.0.1 is unavailable") and "copy from an hour ago" in stale_out.splitlines()[0] and "Headline number 0" in stale_out, stale_out.splitlines()[0])
+for f in glob.glob(f"{sh.DIR}/cache/*.json"):
+    os.remove(f)
+_, _, err = timed(nf, None, "simon willison", 2)
+check("news: feed down and nothing cached fails loudly", err is not None and "couldn't reach" in err, str(err))
+# pacing (shared across calls), cookies, size cap
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", srv.server_address[1]), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+t0 = time.monotonic()
+for _ in range(3):
+    sh.pace("t-pace", 0.8, 0.0, time.monotonic() + 9)
+check("http: per-key pacing spaces calls out (3 calls at a 0.8 s gap)", 1.5 <= time.monotonic() - t0 <= 2.5, f"{time.monotonic() - t0:.1f}s")
+_, _, err = timed(lambda: sh.pace("t-pace", 5.0, 0.0, time.monotonic() + 2, "Test site"))
+check("http: a pacing wait that cannot fit the budget fails at once", err is not None and "Test site" in err, str(err))
+sh.get(U + "/cookie", profile="telegram", key="t-cook")
+jar = json.load(open(f"{sh.DIR}/cookies/127.0.0.1.json"))
+echo = sh.get(U + "/echo-cookie", profile="telegram", key="t-cook").text
+check("http: anonymous cookie jar kept on disk and sent back; login-type cookies refused", set(jar) == {"VISITOR"} and "VISITOR=abc" in echo and "SID" not in echo, f"{sorted(jar)} {echo}")
+sh.COOKIES_ON = False
+check("http: cookie switch off sends none", sh.get(U + "/echo-cookie", profile="telegram", key="t-cook").text == "none")
+sh.COOKIES_ON = True
+check("http: profiles without cookies never send the jar", sh.get(U + "/echo-cookie", key="t-cook2").text == "none")
+sh.HARD_BODY_MAX = 1000
+_, _, err = timed(lambda: sh.get(U + "/big", key="t-big"))
+check("http: an oversize page is refused loudly", err is not None and "too large" in err and "127.0.0.1" in err, str(err))
+sh.HARD_BODY_MAX = 6 * 1024 * 1024
+sh.CACHE_MAX_BYTES = 600
+for i in range(8):
+    sh.get(U + f"/page{i}", key="t-cap", ttl=60)
+used = sum(os.path.getsize(f) for f in glob.glob(f"{sh.DIR}/cache/*.json"))
+check("http: the disk cache stays under its size cap (oldest evicted)", used <= 600 and len(glob.glob(f"{sh.DIR}/cache/*.json")) >= 1, f"{used} B")
+# captions: the 30 min cooldown (set above by Y._error(IpBlocked)) stops every further caption request before YouTube is asked
+Y._both = lambda *a: (_ for _ in ()).throw(AssertionError("must not ask YouTube while the caption cooldown runs"))
+sh.DIR = f"{T}/http"  # the directory youtube_video_server used when it started the cooldown above
+dt, _, err = timed(Y._load, "ccccccccccc", None)
+check("youtube_video: during the caption cooldown nothing is sent and the spoken error says when to retry",
+      err is not None and "blocking caption requests" in err and "30 minutes" in err and dt < 0.3, f"{dt:.2f}s: {err}")
+srv.shutdown(); srv.server_close()
 
 print(f"test_bridge: {len(FAILS)} failed" if FAILS else "test_bridge: all passed")
 os._exit(1 if FAILS else 0)  # don't wait for the stalled test servers' worker threads

@@ -1,5 +1,7 @@
 """Shared reader for public Telegram channels (the login-free t.me/s/<channel> web preview) used by the teacher
-update tools (Habib Omar, Ahmed Saad). Fetched live on every call, nothing stored. Every post is returned with its
+update tools (Habib Omar, Ahmed Saad). Fetched through stackchan_http (Chrome profile, anonymous cookie jar, cached
+2 minutes on disk, never in RAM); if Telegram is unavailable an older copy is shown only with an explicit note
+(stale_notes) that the tool must say. Every post is returned with its
 date, its text (YouTube links replaced by the words 'YouTube video', which are not worth speaking) and the ids of the
 YouTube videos it links, which Stack-chan passes to the generic youtube_video tool. Fails loudly on any layout change."""
 
@@ -7,16 +9,16 @@ from __future__ import annotations
 
 import html
 import re
+import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
-import httpx
-
+import stackchan_http as sh
 from youtube_video_server import oembed, video_id
 
-UA = "Mozilla/5.0 (compatible; stackchan-telegram/1.0)"
-TIMEOUT = httpx.Timeout(connect=4, read=6, write=4, pool=4)
+stale_notes = sh.stale_notes  # tools wrap their fetching in `with tg.stale_notes() as stale:` and say every note
+CACHE_TTL = 120
 _YT_URL = re.compile(r"https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/[^\s<>\"']+", re.I)
 _pool = ThreadPoolExecutor(max_workers=5, thread_name_prefix="tgtitle")
 
@@ -31,8 +33,7 @@ def clean(text: str) -> str:
 
 
 def fetch(channel: str) -> str:
-    r = httpx.get(f"https://t.me/s/{channel}", timeout=TIMEOUT, follow_redirects=True, headers={"User-Agent": UA})
-    r.raise_for_status()
+    r = sh.get(f"https://t.me/s/{channel}", profile="telegram", ttl=CACHE_TTL, allow_stale=True, deadline=time.monotonic() + 5.5)
     if len(r.content) < 200:
         raise RuntimeError(f"empty or tiny response from t.me/s/{channel} ({len(r.content)} bytes)")
     return r.text

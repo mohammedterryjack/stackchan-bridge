@@ -6,7 +6,7 @@ COMPOSE := docker compose
 PLACEHOLDER := your-xiaozhi-mcp-endpoint-goes-here
 SMOKE ?= tools/smoke.txt
 
-.PHONY: help check env build up setup run logs test test-web stop restart
+.PHONY: help check env build up setup run logs test test-web test-youtube stop restart
 
 help:
 	@echo "make setup    check tools, check .env, build and start the bridge"
@@ -14,6 +14,7 @@ help:
 	@echo "make logs     follow bridge logs"
 	@echo "make test     call tools from every module inside the running bridge"
 	@echo "make test-web  opt-in: one DuckDuckGo web search (kept out of make test so it never trips their bot check)"
+	@echo "make test-youtube  opt-in: live YouTube caption reads (kept out of make test so it never trips YouTube's caption limit)"
 	@echo "make stop     stop the bridge"
 	@echo "make restart  restart the bridge"
 
@@ -46,6 +47,9 @@ test:
 
 test-web:
 	@$(MAKE) --no-print-directory test SMOKE=tools/smoke-web.txt
+
+test-youtube:
+	@$(MAKE) --no-print-directory test SMOKE=tools/smoke-youtube.txt
 
 stop:
 	$(COMPOSE) stop stackchan-bridge

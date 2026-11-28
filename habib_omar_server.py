@@ -14,7 +14,7 @@ import unicodedata
 import urllib.parse
 from datetime import datetime, timezone
 
-import httpx
+import stackchan_http as sh
 from app import mcp
 from hijridate import Hijri
 
@@ -24,7 +24,6 @@ from mcp_tool_log import get_logger, logged, note
 log = get_logger("HABIB_OMAR")
 
 UA = "Mozilla/5.0 (compatible; stackchan-habib-omar/2.0)"
-TIMEOUT = httpx.Timeout(connect=4, read=6, write=4, pool=4)
 CACHE_TTL = 300
 MAX_LIMIT = 10
 PART_CHARS = 800
@@ -39,7 +38,6 @@ LABEL = "Habib Omar bin Hafiz"
 A = "Habib Omar bin Hafiz (Habib Umar):"
 H = "Say each item's date; translate Arabic when speaking."
 
-_cache: dict[str, tuple[float, object]] = {}
 _last_list: dict[str, list[dict]] = {}
 
 _HMONTHS = {
@@ -51,15 +49,12 @@ _HNAMES = ["Muharram", "Safar", "Rabi al-Awwal", "Rabi al-Thani", "Jumada al-Ula
            "Shaban", "Ramadan", "Shawwal", "Dhul-Qadah", "Dhul-Hijjah"]
 
 
-def _fetch(url: str) -> httpx.Response:
-    hit = _cache.get(url)
-    if hit and time.monotonic() - hit[0] < CACHE_TTL:
-        return hit[1]  # type: ignore[return-value]
-    resp = httpx.get(url, timeout=TIMEOUT, follow_redirects=True, headers={"User-Agent": UA})
-    resp.raise_for_status()
+def _fetch(url: str) -> sh.Response:
+    """Shared client: disk-cached CACHE_TTL seconds; if the site is down an older copy comes back only with a stale
+    note, which habib_omar_latest / habib_omar_read say (stale_notes)."""
+    resp = sh.get(url, ua=UA, ttl=CACHE_TTL, allow_stale=True, deadline=time.monotonic() + 5.5)
     if len(resp.content) < 200:
         raise RuntimeError(f"empty or tiny response from {url} ({len(resp.content)} bytes)")
-    _cache[url] = (time.monotonic(), resp)
     return resp
 
 
@@ -177,10 +172,11 @@ def habib_omar_latest(source: str | None = None, limit: int = 5) -> str:
     if not 1 <= int(limit) <= MAX_LIMIT:
         raise ValueError(f"limit must be between 1 and {MAX_LIMIT}")
     src = _source(source)
-    items = _items(src)[: int(limit)]
+    with sh.stale_notes() as stale:
+        items = _items(src)[: int(limit)]
     tg.name_bare_videos(items)
     note(*[it["link"] for it in items])
-    lines = [f"{LABEL}, latest ({src}), newest first:"]
+    lines = [f"{LABEL}, latest ({src}), newest first:", *dict.fromkeys(stale)]
     for i, it in enumerate(items, 1):
         bit = f"{i}. [{it['source']}, {it['date']}, {_age(it['when'])}] {it['title']}"
         if it.get("videos"):
@@ -231,14 +227,17 @@ def habib_omar_read(index: int | None = None, url: str | None = None, part: int 
         item = {"source": "url", "title": urllib.parse.unquote(u.rstrip("/").split("/")[-1])[:80], "link": u, "date": "", "body": ""}
     elif index is not None:
         src = _source(source)
-        items = _last_list.get(src) or _items(src)
+        with sh.stale_notes() as stale:
+            items = _last_list.get(src) or _items(src)
         i = int(index)
         if not 1 <= i <= len(items):
             raise ValueError(f"index {i} out of range: 1 to {len(items)} (call habib_omar_latest first)")
         item = items[i - 1]
     else:
         raise ValueError("pass index= from habib_omar_latest, or url=")
-    parts = _parts(item["body"] or _article_body(item["link"]))
+    with sh.stale_notes() as stale2:
+        parts = _parts(item["body"] or _article_body(item["link"]))
+    stale = [*dict.fromkeys([*stale, *stale2])]
     if p > len(parts):
         raise ValueError(f"part {p} out of range: this update has parts 1 to {len(parts)}")
     note(item["link"])
@@ -247,4 +246,4 @@ def habib_omar_read(index: int | None = None, url: str | None = None, part: int 
         more = (f"habib_omar_read(index={int(index)}, part={p + 1}" + (f", source={source!r})" if source else ")")
                 if index is not None else f"habib_omar_read(url=..., part={p + 1})")
     head = f"{LABEL}. [{item['source']}" + (f", {item['date']}" if item.get("date") else "") + f"] {item['title']}. Part {p} of {len(parts)}:"
-    return "\n".join(x for x in [head, parts[p - 1], tg.videos_note(item), f"Next: {more}"] if x)
+    return "\n".join(x for x in [*stale, head, parts[p - 1], tg.videos_note(item), f"Next: {more}"] if x)
