@@ -354,8 +354,27 @@ TG.fetch = lambda ch: page
 got = TG.posts("Chan")
 check("telegram reader pulls YouTube ids out and keeps links unspoken",
       len(got) == 1 and sorted(got[0]["videos"]) == ["BB1OS9zrDDo", "svUxhJzV3Ow"] and "youtu" not in got[0]["body"] and "(YouTube video)" in got[0]["body"], str(got[0]["videos"]) if got else "no posts")
-import ahmed_saad_server as AS, habib_omar_server as HB
-check("teacher tools registered", all(hasattr(m, n) for m, n in ((AS, "ahmed_saad_updates"), (HB, "habib_omar_latest"), (HB, "habib_omar_read"))))
+import ahmed_saad_server as AS, habib_omar_server as HB, naqshbandi_server as NQ
+check("teacher tools registered", all(hasattr(m, n) for m, n in ((AS, "ahmed_saad_updates"), (HB, "habib_omar_latest"), (HB, "habib_omar_read"), (NQ, "naqshbandi_updates"))))
+from datetime import datetime, timezone as _tz
+_when = datetime(2026, 11, 28, 5, 43, tzinfo=_tz.utc)
+_posts = [{"source": "telegram", "title": "A Visit to Makkah and Madinah", "when": _when,
+           "date": "2026-11-28 05:43 UTC", "link": "https://t.me/Sufi_qalam/1",
+           "body": "A Visit to Makkah and Madinah. Mawlana Sheikh Muhammad Adil ar-Rabbani. (YouTube video)",
+           "videos": ["WHtq7l3wG68"]}]
+_tg_posts = NQ.tg.posts
+NQ.tg.posts = lambda ch: list(_posts)
+nq = getattr(NQ.naqshbandi_updates, "fn", NQ.naqshbandi_updates)
+listing = nq(limit=3)
+check("naqshbandi_updates lists the latest sohbet with its date and video id",
+      "Makkah" in listing and "2026-11-28" in listing and "[video WHtq7l3wG68]" in listing
+      and "naqshbandi_updates(index=N)" in listing, listing[:180])
+one = nq(index=1)
+check("naqshbandi_updates reads a post in parts and points youtube_video at the id",
+      "Part 1 of" in one and "youtube_video(video='WHtq7l3wG68')" in one and "end of post" in one, one[:200])
+check("naqshbandi_updates rejects a bad index or part loudly",
+      "out of range" in (timed(lambda: nq(index=99))[2] or "") and "out of range" in (timed(lambda: nq(index=1, part=9))[2] or ""))
+NQ.tg.posts = _tg_posts
 
 # ---- 5. stackchan_http (local server only: nothing here touches the internet or the live cooldowns)
 import http.server, glob

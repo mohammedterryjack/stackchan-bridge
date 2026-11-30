@@ -1,5 +1,5 @@
 """Shared reader for public Telegram channels (the login-free t.me/s/<channel> web preview) used by the teacher
-update tools (Habib Omar, Ahmed Saad). Fetched through stackchan_http (Chrome profile, anonymous cookie jar, cached
+update tools (Habib Omar, Ahmed Saad, Naqshbandi / Sufi Qalam). Fetched through stackchan_http (Chrome profile, anonymous cookie jar, cached
 2 minutes on disk, never in RAM); if Telegram is unavailable an older copy is shown only with an explicit note
 (stale_notes) that the tool must say. Every post is returned with its
 date, its text (YouTube links replaced by the words 'YouTube video', which are not worth speaking) and the ids of the
