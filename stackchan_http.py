@@ -103,9 +103,11 @@ PROFILES: dict[str, Profile] = {p.name: p for p in (
     Profile("web", "That website", ua="stackchan-web/1.0", ttl=300),
     Profile("nominatim", "Nominatim", min_gap=1.1, jitter=0.2, ttl=7 * 86400, cooldown_429=900),
     Profile("api", "", ),
+    Profile("metals", "the gold and silver price feed", ttl=6 * 3600, cooldown_429=600),
 )}
 HOSTS = {"youtube.com": "youtube", "www.youtube.com": "youtube", "m.youtube.com": "youtube", "t.me": "telegram",
-         "html.duckduckgo.com": "ddg", "nominatim.openstreetmap.org": "nominatim"}
+         "html.duckduckgo.com": "ddg", "nominatim.openstreetmap.org": "nominatim",
+         "xaus.com": "metals"}
 
 
 def profile_for(url: str, name: str | None = None) -> Profile:

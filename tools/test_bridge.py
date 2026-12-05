@@ -376,6 +376,120 @@ check("naqshbandi_updates rejects a bad index or part loudly",
       "out of range" in (timed(lambda: nq(index=99))[2] or "") and "out of range" in (timed(lambda: nq(index=1, part=9))[2] or ""))
 NQ.tg.posts = _tg_posts
 
+import zakat_server as ZK
+check("zakat_calculate is registered", hasattr(ZK, "zakat_calculate"))
+zk = getattr(ZK.zakat_calculate, "fn", ZK.zakat_calculate)
+_ZK = dict(currency="GBP", nisab="gold", as_of="2026-12-05",
+           holdings='[{"kind":"cash","amount":10000,"acquired":"2025-01-01","source":"capital"}]',
+           debts=0, debt_offset_assets=0, receivables="[]", trader_type="none",
+           dipped_below_nisab="no", personal_jewellery_value=0,
+           gold_price_per_gram=100, silver_price_per_gram=1)
+
+def _zk(**kw):
+    a = dict(_ZK); a.update(kw)
+    return timed(lambda: zk(**a))
+
+dt, _, err = _zk(currency=None, nisab=None, holdings=None, debts=None)
+check("zakat_calculate lists every missing field and does not calculate",
+      err is not None and "still need" in err and "currency" in err and "nisab" in err
+      and "holdings" in err and "debts" in err and "Zakat due" not in err, str(err)[:220])
+
+dt, out, err = _zk()
+check("zakat_calculate: cash above the gold nisab (10000 at £100/g, nisab £8500) pays 2.5%",
+      err is None and "Nisab is met" in out and "£250.00" in out, (err or out)[:200])
+
+dt, out, err = _zk(holdings='[{"kind":"cash","amount":8000,"acquired":"2025-01-01","source":"capital"}]')
+check("zakat_calculate: cash below the gold nisab pays nothing",
+      err is None and "Nisab is not met" in out and "no zakat is due" in out, (err or out)[:200])
+
+_combo = ('[{"kind":"gold","grams":42.5,"purity":24,"acquired":"2025-01-01","source":"capital"},'
+          '{"kind":"silver","grams":297.5,"acquired":"2025-01-01","source":"capital"}]')
+dt, out, err = _zk(holdings=_combo)
+check("zakat_calculate: half a gold nisab plus half a silver nisab are joined by parts and zakat is due",
+      err is None and "Nisab is met" in out and "£113.69" in out, (err or out)[:220])
+
+_value = ('[{"kind":"gold","grams":4.25,"purity":24,"acquired":"2025-01-01","source":"capital"},'
+          '{"kind":"silver","grams":535.5,"acquired":"2025-01-01","source":"capital"}]')
+dt, out, err = _zk(holdings=_value, gold_price_per_gram=10000)
+check("zakat_calculate: gold and silver are not joined by market value (Kharashi)",
+      err is None and "Nisab is not met" in out, (err or out)[:220])
+
+dt, out, err = _zk(debts=2000)
+check("zakat_calculate: debts reduce zakatable cash (10000-2000 falls below a £8500 nisab)",
+      err is None and "Nisab is not met" in out and "Debts of £2,000.00" in out, (err or out)[:220])
+
+dt, out, err = _zk(holdings='[{"kind":"cash","amount":30000,"acquired":"2025-01-01","source":"capital"}]',
+                   debts=20000, debt_offset_assets=10000)
+check("zakat_calculate: debts are first set against personal property (Risala 25.8c: 30, debt 20, goods 10 leaves 20)",
+      err is None and "£20,000.00" in out and "£500.00" in out and "set against" in out, (err or out)[:240])
+
+_trade = '[{"kind":"trade","amount":20000,"acquired":"2025-01-01","source":"capital"}]'
+dt, out, err = _zk(holdings=_trade, trader_type="muhtakir")
+check("zakat_calculate: unsold muhtakir goods are left out until sale",
+      err is None and "muhtakir" in out and "not zakated until you sell" in out and "Zakat due" not in out, (err or out)[:220])
+
+_sold = '[{"kind":"trade","amount":20000,"acquired":"2024-01-01","source":"capital","sold_on":"2026-01-01"}]'
+dt, out, err = _zk(holdings=_sold, trader_type="muhtakir")
+check("zakat_calculate: sold muhtakir goods pay for one year only",
+      err is None and "£500.00" in out and "one year only" in out, (err or out)[:220])
+
+dt, out, err = _zk(holdings=_trade, trader_type="mudir", sold_this_year="yes")
+check("zakat_calculate: a mudir who sold this year values the stock",
+      err is None and "£500.00" in out, (err or out)[:200])
+
+dt, out, err = _zk(holdings=_trade, trader_type="mudir", sold_this_year="no")
+check("zakat_calculate: a mudir who sold nothing this year does not value the stock",
+      err is None and "not valued this year" in out and "Zakat due" not in out, (err or out)[:220])
+
+dt, out, err = _zk(holdings='[{"kind":"cash","amount":20000,"acquired":"2026-06-01","source":"capital"}]')
+check("zakat_calculate: a hawl that has not completed pays nothing and says when it is due",
+      err is None and "has not yet completed a lunar year" in out and "Zakat due" not in out, (err or out)[:240])
+
+_faida = ('[{"kind":"cash","amount":10000,"acquired":"2025-01-01","source":"capital"},'
+          '{"kind":"cash","amount":5000,"acquired":"2026-06-01","source":"salary"}]')
+dt, out, err = _zk(holdings=_faida)
+check("zakat_calculate: a salary (fa'ida) has its own hawl and is not in this year's zakat",
+      err is None and "£250.00" in out and "£5,000.00" in out and "salary" in out.lower(), (err or out)[:260])
+
+_profit = ('[{"kind":"cash","amount":8000,"acquired":"2025-01-01","source":"capital"},'
+           '{"kind":"cash","amount":4000,"acquired":"2025-06-01","source":"profit","joins_acquired":"2025-01-01"}]')
+dt, out, err = _zk(holdings=_profit)
+check("zakat_calculate: profit follows the hawl of its capital (8000+4000 pays £300)",
+      err is None and "£300.00" in out, (err or out)[:200])
+
+class _Boom:
+    def __init__(self, *a, **k):
+        raise ZK.sh.HostUnreachable("xaus.com is down")
+_old_get = ZK.sh.get
+ZK.sh.get = lambda *a, **k: (_ for _ in ()).throw(ZK.sh.HostUnreachable("xaus.com is down"))
+dt, _, err = _zk(gold_price_per_gram=None, silver_price_per_gram=None)
+ZK.sh.get = _old_get
+check("zakat_calculate: a failed price fetch is said out loud, with no fallback figure",
+      err is not None and "couldn't get live gold and silver prices" in err and "no fallback" in err
+      and "gold_price_per_gram" in err, str(err)[:220])
+
+_rec = '[{"amount":5000,"type":"qard","hoped":"yes","collected":"no"}]'
+dt, out, err = _zk(receivables=_rec)
+check("zakat_calculate: an uncollected loan is not in this year's figure",
+      err is None and "still owed" in out and "qard" in out and "£250.00" in out, (err or out)[:240])
+
+_rec_m = '[{"amount":3000,"type":"trade","hoped":"yes","collected":"no"}]'
+dt, out, err = _zk(holdings=_trade, trader_type="mudir", sold_this_year="yes", receivables=_rec_m)
+check("zakat_calculate: a mudir includes a hoped-for trade debt in the yearly valuation (20000+3000 pays £575)",
+      err is None and "hoped-for trade debt" in out and "£575.00" in out, (err or out)[:240])
+
+dt, out, err = _zk(personal_jewellery_value=2000)
+check("zakat_calculate: personal-use jewellery is mentioned and excluded",
+      err is None and "Jewellery in regular use worth £2,000.00 was not included" in out and "£250.00" in out, (err or out)[:240])
+
+dt, out, err = _zk(dipped_below_nisab="yes", nisab_restored_on="2026-06-01")
+check("zakat_calculate: a dip below nisab restarts the lunar year of cash, gold and silver",
+      err is None and "starts again from 2026-06-01" in out and "Zakat due" not in out, (err or out)[:260])
+
+dt, out, err = _zk(holdings='[{"kind":"cash","amount":20000,"acquired":"2026-06-01","source":"recovered"}]')
+check("zakat_calculate: recovered lost wealth starts a new hawl from the recovery date",
+      err is None and "has not yet completed a lunar year" in out and "Zakat due" not in out, (err or out)[:240])
+
 # ---- 5. stackchan_http (local server only: nothing here touches the internet or the live cooldowns)
 import http.server, glob
 import stackchan_http as sh
