@@ -613,5 +613,37 @@ check("youtube_video: during the caption cooldown nothing is sent and the spoken
       err is not None and "blocking caption requests" in err and "30 minutes" in err and dt < 0.3, f"{dt:.2f}s: {err}")
 srv.shutdown(); srv.server_close()
 
+# Snowden documents: on-disk SQLite index built into the image (Snowchive metadata + extracted text)
+import snowden_server as SD
+check("snowden tools registered", hasattr(SD, "snowden_search") and hasattr(SD, "snowden_read"))
+_, out, err = timed(lambda: SD._search("xkeyscore", 5))
+check("snowden_search finds XKEYSCORE documents with codes, labels and snippets, under the reply cap",
+      err is None and 'match "xkeyscore"' in out and out.count("\n") >= 6 and "snowden_read(doc_id=CODE" in out
+      and len(out) <= 980 and "(c2eec9)" in out, (err or out)[:200])
+_, out, err = timed(lambda: SD._search('"bulk collection"', 3))
+check("snowden_search treats a quoted phrase literally (no doubled quotes)",
+      err is None and 'match "bulk collection"' in out, (err or out)[:160])
+_, _, err = timed(lambda: SD._search("X-KEYSCORE", 2))
+check("snowden_search: punctuation like '-' is literal, not an FTS operator", err is None, str(err))
+_, out, err = timed(lambda: SD._read("c2eec9", 0))
+check("snowden_read part 0 gives an overview of the XKEYSCORE intro",
+      err is None and "XKEYSCORE intro (c2eec9)" in out and "Summary:" in out and "part=1" in out and len(out) <= 980,
+      (err or out)[:200])
+_, p1, e1 = timed(lambda: SD._read("EFF_-_20130731-guard-xkeyscore_training_slides", 1))
+_, p2, e2 = timed(lambda: SD._read("c2eec9", 2))
+check("snowden_read reads text in parts by code or Snowchive id",
+      e1 is None and "Part 1 of 11" in p1 and "What is XKEYSCORE?" in p1 and e2 is None and "Part 2 of 11" in p2
+      and len(p1) <= 980 and len(p2) <= 980, (e1 or e2 or p1)[:200])
+_, _, err = timed(lambda: SD._read("c2eec9", 999))
+_, _, err2 = timed(lambda: SD._read("no-such-doc", 0))
+check("snowden_read rejects a bad part or unknown document loudly",
+      err is not None and "out of range" in err and err2 is not None and "snowden_search" in err2, f"{err} / {err2}")
+_sd_db = SD.DB
+SD.DB = f"{T}/missing-snowden.sqlite"
+_, _, err = timed(lambda: SD._search("prism", 3))
+SD.DB = _sd_db
+check("snowden_search says loudly when the index is missing (no fallback)",
+      err is not None and "missing" in err, str(err))
+
 print(f"test_bridge: {len(FAILS)} failed" if FAILS else "test_bridge: all passed")
 os._exit(1 if FAILS else 0)  # don't wait for the stalled test servers' worker threads

@@ -140,3 +140,6 @@ stackchan|ahmed_saad_updates|{"index":1}
 stackchan|naqshbandi_updates|{"limit":3}
 stackchan|naqshbandi_updates|{"index":1}
 stackchan|zakat_calculate|{"currency":"GBP","nisab":"gold","as_of":"2026-12-05","holdings":"[{\"kind\":\"cash\",\"amount\":10000,\"acquired\":\"2025-01-01\",\"source\":\"capital\"}]","debts":0,"debt_offset_assets":0,"receivables":"[]","trader_type":"none","dipped_below_nisab":"no","personal_jewellery_value":0,"gold_price_per_gram":100,"silver_price_per_gram":1,"_expect":"Zakat due"}
+stackchan|snowden_search|{"query":"xkeyscore","limit":3}
+stackchan|snowden_read|{"doc_id":"c2eec9","part":0}
+stackchan|snowden_read|{"doc_id":"c2eec9","part":1}
