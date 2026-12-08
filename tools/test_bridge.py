@@ -816,5 +816,37 @@ EP.REPO, EP._rev = _ep_repo, _ep_rev
 check("epstein: dataset unreachable is a spoken error on search and read (no fallback)",
       err is not None and "Hugging Face" in err and err2 is not None and "Hugging Face" in err2, f"{err} / {err2}")
 
+# Book tools: fast byte-range copies on Hugging Face (mohammedtj/<book>, fast_book.py), same answers as the old DuckDB path
+import fast_book as FB
+import hilya_server as HI, sufi_classics_server as SC, japanese_server as JA, zine_server as ZI, gospel_server as GO
+t_c, out, err = timed(lambda: HI._search_impl("Fudayl zuhd", 2))
+check("hilya_search from cold (layout, postings, text) answers with entries and read hints in under 6.5 s",
+      err is None and out.count("hilya_read(person='") == 2 and t_c < 6.5, (err or out)[:200] + f" {t_c:.1f}s")
+t_w, out, err = timed(lambda: HI._search_impl("patience", 3))
+_m = _re.search(r"hilya_read\(person='(\d+)', part=(\d+)\)", out or "")
+check("hilya_search warm: a topic word mapped to Arabic answers in under 4.5 s", err is None and _m and t_w < 4.5, (err or out)[:200] + f" {t_w:.1f}s")
+t_r, rd, err = timed(lambda: HI._read_impl(_m.group(1), int(_m.group(2)))) if _m else (0, None, "no hit")
+check("hilya lookup: the first hit's entry and part read straight away (text, part count, next call) in under 3 s",
+      err is None and f"Part {_m.group(2)}/" in rd and "Next: " in rd and t_r < 3.0, (err or rd or "")[:200] + f" {t_r:.1f}s")
+SC._fb.ensure()
+t_s, out, err = timed(lambda: SC._search_impl("ibnarabi", "الروح", 2))
+check("ibnarabi_search (Futuhat, 26 MB of Arabic) answers in under 4.5 s", err is None and "ibnarabi_read(chapter=" in out and t_s < 4.5,
+      (err or out)[:200] + f" {t_s:.1f}s")
+JA._fb.ensure()
+t_j, out, err = timed(lambda: JA._phrase_search("the", 2, "beginner"))
+check("japanese_phrase: a word in 37,000 phrases answers in under 4.5 s", err is None and "In Japanese:" in out and t_j < 4.5,
+      (err or out)[:200] + f" {t_j:.1f}s")
+ZI._fb.ensure()
+t_z, out, err = timed(lambda: ZI._search_impl("buffer overflow", None, 3))
+check("zine_search: a two-word phrase answers with 3 checked hits in under 5 s",
+      err is None and len((out or "").split("\n")) == 3 and "buffer overflow" in (out or "").lower() and t_z < 5.0, (err or out)[:200] + f" {t_z:.1f}s")
+t_g, out, err = timed(lambda: GO.c.search_impl("good shepherd", None, 2))
+check("gospel_search: phrase verses first, with the match count", err is None and out.startswith("3 verses match") and "good shepherd" in out.lower(),
+      (err or out)[:200] + f" {t_g:.1f}s")
+_nb = FB.FastBook("mohammedtj/no-such-book-dataset", "test book", {"t": "SELECT * FROM {src}"})
+FB.BOOKS.remove(_nb)
+_, _, err = timed(lambda: _nb.q("SELECT count(*) FROM t"))
+check("fast_book: a dataset that is not there is a spoken Hugging Face error (no fallback)", err is not None and "Hugging Face" in err, str(err)[:200])
+
 print(f"test_bridge: {len(FAILS)} failed" if FAILS else "test_bridge: all passed")
 os._exit(1 if FAILS else 0)  # don't wait for the stalled test servers' worker threads

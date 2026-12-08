@@ -1,14 +1,15 @@
 """Shared verse-corpus MCP builder for gospel_server.py and ethiopian_server.py: one row per verse from a Hugging Face
-parquet, read on demand. Tools: {pfx}_read (no chapter = random verse), {pfx}_search (no query = list books). Each call logs one stderr line via
+dataset in the fast byte-range layout (fast_book.py: books, chapters and verse numbers in RAM, text read live). Tools: {pfx}_read (no chapter = random verse), {pfx}_search (no query = list books). Each call logs one stderr line via
 mcp_tool_log; an unreachable dataset fails the call aloud (no fallback)."""
 
 from __future__ import annotations
 
 import re
+import time
 
 from fastmcp import FastMCP
 
-from hf_data import HFTable
+from fast_book import FastBook, deadline, IN_ROWS, rows_arg
 
 import bookmarks
 
@@ -31,13 +32,13 @@ def _lang_note(lang: str) -> str:
 
 
 class Corpus:
-    def __init__(self, name: str, repo: str, pfx: str, books: list[str], aliases: dict[str, str]):
+    def __init__(self, name: str, repo: str, pfx: str, books: list[str], aliases: dict[str, str], lang: bool = False):
         self.repo, self.pfx, self.books, self.aliases = repo, pfx, books, aliases
         self.log = get_logger(name)
         self.names: dict[str, str] = {}
         self.order: list[tuple[str, str, int, int]] = []
-        self.table = HFTable(repo, name.title(), {"t": lambda src, cols: "SELECT id, book_key, book, chapter, verse, text, source, "
-                             + ("language" if "language" in cols else "'en'") + " AS lang, lower(text) AS lt FROM " + src}, on_ready=self._index)
+        self.table = FastBook(repo, name.title(), {"t": "SELECT r, id, book_key, book, chapter, verse, len_text, source, "
+                              + ("language" if lang else "'en'") + " AS lang FROM {src}"}, on_ready=self._index)
 
     def _index(self, q) -> None:
         rows = q("SELECT book_key, any_value(book), min(id), count(*), count(DISTINCT chapter) FROM t GROUP BY 1 ORDER BY 3")
@@ -88,7 +89,9 @@ class Corpus:
         if not 1 <= s <= vmax and not (s == 0 and bk == "barnabas") or e < s:
             raise ValueError(f"{name} {c} has verses 1 to {vmax}; got {s}-{e}.")
         e = min(e, s + MAX_VERSES - 1)
-        rows = self.q("SELECT id, verse, text, lang FROM t WHERE book_key = ? AND chapter = ? AND verse BETWEEN ? AND ? ORDER BY verse", [bk, c, s, e])
+        meta = self.q("SELECT id, verse, r, lang FROM t WHERE book_key = ? AND chapter = ? AND verse BETWEEN ? AND ? ORDER BY verse", [bk, c, s, e])
+        txt = self.table.texts([m[2] for m in meta], deadline()) if meta else {}
+        rows = [(rid, v, txt[r]["text"], lg) for rid, v, r, lg in meta]
         out, last = [], s - 1
         for rid, v, txt, _ in rows:
             if out and sum(len(x) for x in out) + len(txt) > MAX_CHARS:
@@ -114,10 +117,34 @@ class Corpus:
             bk, scope = self.book(book)
             f, fp = " AND book_key = ?", [bk]
         phrase = " ".join(words)
-        where = " AND ".join("regexp_matches(lt, ?)" for _ in words)
         pats = [rf"\b{re.escape(w)}" if w.isascii() else re.escape(w) for w in words]
-        rows = self.q(f"SELECT id, book, chapter, verse, text FROM t WHERE {where}{f} ORDER BY contains(lt, ?) DESC, id LIMIT ?", pats + fp + [phrase, int(limit)])
-        total = self.q(f"SELECT count(*) FROM t WHERE {where}{f}", pats + fp)[0][0]
+        dl = deadline()
+        hits = self.table.find("lt", pats, dl, re.ASCII)
+        if None in hits:
+            raise ValueError(f"{words[hits.index(None)]!r} is in almost every verse; add a rarer word.")
+        common = set.intersection(*(set(h) for h in hits))
+        meta = {m[0]: m[1:] for m in self.q("SELECT r, id, book, chapter, verse FROM t WHERE " + IN_ROWS + f"{f} ORDER BY id",
+                                            [rows_arg(common)] + fp)}
+        total, order = len(meta), list(meta)
+        if len(words) > 1:  # verses holding the whole phrase first, then by id: read matches in id order, 24 blocks a round,
+            # until `limit` of them hold the phrase (or all are read; if time runs short, the ones read so far decide)
+            has, i, blocks = [], 0, None
+            while i < len(order) and len(has) < int(limit) and dl - time.monotonic() > 2.5:
+                chk, blocks = [], set()
+                while i < len(order):
+                    b = self.table.blocks_of([order[i]])[0]
+                    if b not in blocks and len(blocks) >= 24:
+                        break
+                    blocks.add(b)
+                    chk.append(order[i])
+                    i += 1
+                txt = self.table.texts(chk, dl)
+                has += [r for r in chk if phrase in txt[r]["text"].lower()]
+            first = set(has[:int(limit)])
+            order = [r for r in order if r in first] + [r for r in order if r not in first]
+        top = order[:int(limit)]
+        txt = self.table.texts(top, dl) if top else {}
+        rows = [(meta[r][0], meta[r][1], meta[r][2], meta[r][3], txt[r]["text"]) for r in top]
         if not rows:
             return f"No verse in {scope} has all of: {', '.join(words)}. Try fewer words or {self.pfx}_read()."
         note(*[r[0] for r in rows])
@@ -129,7 +156,8 @@ class Corpus:
         if book:
             bk, _ = self.book(book)
             f, fp = " AND book_key = ?", [bk]
-        rid, b, c, v, t, lg = self.q(f"SELECT id, book, chapter, verse, text, lang FROM t WHERE length(text) > 60{f} ORDER BY random() LIMIT 1", fp)[0]
+        rid, b, c, v, r, lg = self.q(f"SELECT id, book, chapter, verse, r, lang FROM t WHERE len_text > 60{f} ORDER BY random() LIMIT 1", fp)[0]
+        t = self.table.texts([r], deadline())[r]["text"]
         note(rid)
         return f"{t} ({b} {c}:{v}).{_lang_note(lg)} Next: {self.pfx}_read('{b}', {c}, {v + 1}) or {self.pfx}_read()."
 

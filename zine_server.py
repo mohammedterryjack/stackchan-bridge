@@ -1,10 +1,13 @@
-"""Hacker-zine search MCP: on-demand reads of hf://datasets/MTerryJack/hacker-zines."""
+"""Hacker-zine search MCP: live reads of hf://datasets/mohammedtj/hacker-zines (fast byte-range copy of MTerryJack/hacker-zines,
+read through fast_book.py: ids and titles in RAM, text read on demand). A search narrows the sections with the word index,
+then checks the text of the candidates for the exact query, a few blocks at a time, in zine order."""
 from __future__ import annotations
 
 import re
+import time
 
 from app import mcp
-from hf_data import HFTable
+from fast_book import FastBook, deadline, IN_ROWS, rows_arg
 
 import bookmarks
 
@@ -13,7 +16,10 @@ MAX_LIMIT = 5
 SNIPPET_CHARS = 80
 READ_CHARS = 3000
 
-_q = HFTable("MTerryJack/hacker-zines", "hacker zines", {"zines": "SELECT * FROM {src}"}).q
+FILTER_BYTES = 2 << 20  # a word whose postings are bigger than this (the, and, data) does not narrow the candidates
+VERIFY_BLOCKS = 8  # text blocks read per round while checking candidates
+_fb = FastBook("mohammedtj/hacker-zines", "hacker zines", {"zines": "SELECT * FROM {src}"})
+_q = _fb.q
 
 
 def _snippet(text: str, query: str) -> str:
@@ -53,18 +59,38 @@ def _search_impl(query: str, zine: str | None, limit: int) -> str:
         raise ValueError("query contains NUL")
     needle = q.lower()
 
-    sql = (
-        "SELECT id, zine, issue, article, title, author, text "
-        "FROM zines WHERE contains(lower(text), ?) "
-    )
-    params: list = [needle]
+    dl = deadline()
+    words = list(dict.fromkeys(re.findall(r"[a-z0-9]+", needle)))
+    hits = _fb.find("lt", [re.escape(w) for w in words], dl, max_bytes=FILTER_BYTES) if words else []
+    narrow = [set(h) for h in hits if h is not None]
+    sql, params = "SELECT r, id, zine, issue, article, title, author FROM zines WHERE true", []
+    if narrow:
+        sql += " AND " + IN_ROWS
+        params.append(rows_arg(set.intersection(*narrow)))
     if z is not None:
-        sql += "AND zine = ? "
+        sql += " AND zine = ?"
         params.append(z)
-    sql += "LIMIT ?"
-    params.append(limit)
-
-    rows = _q(sql, params)
+    cand = _q(sql + " ORDER BY r", params)
+    rows, i = [], 0
+    while i < len(cand) and len(rows) < limit:
+        if dl - time.monotonic() < 1.5:
+            if rows:
+                break
+            raise TimeoutError(f"Checking the hacker zines for {q!r} took too long ({i} of {len(cand)} candidate sections checked). "
+                               "Try a rarer word.")
+        batch, blocks = [], set()
+        while i < len(cand):
+            b = _fb.blocks_of([cand[i][0]])[0]
+            if b not in blocks and len(blocks) >= VERIFY_BLOCKS:
+                break
+            blocks.add(b)
+            batch.append(cand[i])
+            i += 1
+        txt = _fb.texts([c[0] for c in batch], dl)
+        for c in batch:
+            t = txt[c[0]]["text"]
+            if needle in t.lower() and len(rows) < limit:
+                rows.append((*c[1:], t))
 
     if not rows:
         scope = f" in {z}" if z else ""
@@ -86,13 +112,14 @@ def _read_impl(chunk_id: str) -> str:
     if not cid:
         raise ValueError("id must be non-empty")
     row = next(iter(_q(
-        "SELECT id, zine, issue, article, title, author, chunk_idx, text, source_url "
+        "SELECT id, zine, issue, article, title, author, chunk_idx, r, source_url "
         "FROM zines WHERE id = ?",
         [cid],
     )), None)
     if row is None:
         raise LookupError(f"unknown id: {cid}")
-    rid, zin, issue, article, title, author, chunk_idx, text, url = row
+    rid, zin, issue, article, title, author, chunk_idx, r, url = row
+    text = _fb.texts([r], deadline())[r]["text"]
     nxt = next(iter(_q(
         "SELECT id FROM zines WHERE zine = ? AND (issue, article, chunk_idx) > (?, ?, ?) "
         "ORDER BY issue, article, chunk_idx LIMIT 1",

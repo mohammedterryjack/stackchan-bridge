@@ -1,17 +1,26 @@
-"""Aesop's Fables MCP: on-demand reads of hf://datasets/MTerryJack/aesop-fables (Townsend translation, 313 fables)."""
+"""Aesop's Fables MCP: live reads of hf://datasets/mohammedtj/aesop-fables (Townsend translation, 313 fables; fast byte-range
+copy of MTerryJack/aesop-fables, read through fast_book.py)."""
 from __future__ import annotations
 
 import re
 
 from app import mcp
-from hf_data import HFTable
+from fast_book import FastBook, deadline, top_bm25
 
 import bookmarks
 
 MAX_LIMIT = 5
 SNIPPET_CHARS = 160
 
-_q = HFTable("MTerryJack/aesop-fables", "Aesop's fables", {"aesop": "SELECT id, title, text, moral FROM {src}"}).q
+_fb = FastBook("mohammedtj/aesop-fables", "Aesop's fables", {"aesop": "SELECT r, id, title, dl FROM {src}"})
+_q = _fb.q
+
+
+def _rows(sql: str, params: list) -> list:
+    """(id, title, text, moral) rows for a meta query returning (r, id, title), text read on demand."""
+    meta = _q(sql, params)
+    txt = _fb.texts([m[0] for m in meta], deadline()) if meta else {}
+    return [(i, ti, txt[r]["text"], txt[r]["moral"]) for r, i, ti in meta]
 
 
 def _speak(text: str) -> str:
@@ -44,19 +53,16 @@ def _search_impl(query: str, limit: int) -> str:
     terms = _terms(q)
     if not terms:
         raise ValueError("query must contain letters or numbers.")
-    pats = [r"\b" + re.escape(t) + r"\b" for t in terms]
-    tf_cols = ", ".join(f"len(regexp_extract_all(lt, ?)) AS tf{i}" for i in range(len(terms)))
-    where = " AND ".join(f"tf{i} > 0" for i in range(len(terms)))
-    df_cols = ", ".join(f"count(*) FILTER (WHERE tf{i} > 0)" for i in range(len(terms)))
-    base = f"WITH d AS (SELECT id, title, txt, lt, len(string_split(lt, ' ')) AS dl, {tf_cols} FROM (SELECT id, title, title || '. ' || text || ' ' || moral AS txt, lower(title || '. ' || text || ' ' || moral) AS lt FROM aesop))"
-    stats = _q(f"{base} SELECT count(*), avg(dl), {df_cols} FROM d", pats)[0]
-    n, avgdl, dfs = stats[0], stats[1], stats[2:]
-    idf = [__import__("math").log(1 + (n - df + 0.5) / (df + 0.5)) for df in dfs]
-    score = " + ".join(f"{idf[i]!r} * tf{i} * 2.2 / (tf{i} + 1.2 * (0.25 + 0.75 * dl / {avgdl!r}))" for i in range(len(terms)))
-    rows = _q(
-        f"{base} SELECT id, title, txt FROM d WHERE {where} ORDER BY ({score}) + CASE WHEN contains(lt, ?) THEN 1.0 ELSE 0 END DESC, id LIMIT ?",
-        pats + [q.lower(), limit],
-    )
+    dl = deadline()
+    hits = _fb.find("lt", [r"\b" + re.escape(t) + r"\b" for t in terms], dl, re.ASCII)
+    if None in hits:
+        raise ValueError(f"{terms[hits.index(None)]!r} is in almost every fable; add a rarer word.")
+    meta = {r: (i, ti, d) for r, i, ti, d in _q("SELECT r, id, title, dl FROM aesop", [])}
+    full = lambda r, t: f"{meta[r][1]}. {t['text']} {t['moral']}"  # noqa: E731
+    ql = q.lower()
+    top, txt = top_bm25(_fb, hits, {r: m[2] for r, m in meta.items()}, limit, lambda r: meta[r][0], dl,
+                        None if terms == [ql] else (lambda r, t: ql in full(r, t).lower()))
+    rows = [(meta[r][0], meta[r][1], full(r, txt[r])) for r in top]
     if not rows:
         return f"No fables mention {q!r}."
     def snip(t: str) -> str:
@@ -82,11 +88,11 @@ def _read_impl(fable_id: int | None, title: str | None) -> str:
         raise ValueError("Give exactly one of fable_id or title.")
     if fable_id is not None:
         n = _q("SELECT count(*) FROM aesop", [])[0][0]
-        rows = _q("SELECT id, title, text, moral FROM aesop WHERE id = ?", [int(fable_id)])
+        rows = _rows("SELECT r, id, title FROM aesop WHERE id = ?", [int(fable_id)])
         if not rows:
             raise LookupError(f"fable_id must be 1 to {n}.")
         return _mark(rows[0], _fmt(rows[0]))
-    rows = _q("SELECT id, title, text, moral FROM aesop WHERE contains(lower(title), ?) ORDER BY lower(title) <> ?, length(title), id LIMIT 4", [t.lower(), t.lower()])
+    rows = _rows("SELECT r, id, title FROM aesop WHERE contains(lower(title), ?) ORDER BY lower(title) <> ?, length(title), id LIMIT 4", [t.lower(), t.lower()])
     if not rows:
         raise LookupError(f"No fable title contains {t!r}. Try aesop_search.")
     others = "; ".join(f"{r[1]} (fable {r[0]})" for r in rows[1:])
@@ -94,7 +100,7 @@ def _read_impl(fable_id: int | None, title: str | None) -> str:
 
 
 def _random_impl() -> str:
-    return _fmt(_q("SELECT id, title, text, moral FROM aesop USING SAMPLE 1", [])[0])
+    return _fmt(_rows("SELECT r, id, title FROM aesop USING SAMPLE 1", [])[0])
 
 
 def _read_or_random(fable_id: int | None, title: str | None) -> str:

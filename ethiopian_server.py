@@ -1,5 +1,5 @@
 """Ethiopian canon MCP: the books of the Ethiopian Orthodox Tewahedo canon that are not in the Tanakh or gospel tools.
-One row per verse from hf://datasets/MTerryJack/ethiopian-canon (read on demand). Sources per row: R. H. Charles 1917
+One row per verse from hf://datasets/mohammedtj/ethiopian-canon (fast byte-range copy of MTerryJack/ethiopian-canon, read live). Sources per row: R. H. Charles 1917
 (Enoch, Jubilees, PD), World English Bible (deuterocanon, Acts-Revelation, PD), and Beta masaheft Ge'ez texts
 (CC BY-SA 4.0): 1-3 Meqabyan, 4 Baruch, Canons of Clement (untranslated Ge'ez). Tools: ethiopian_books, _read, _search, _random."""
 
@@ -30,7 +30,7 @@ ALIASES = {"henok": "enoch", "1enoch": "enoch", "mashafa henok": "enoch", "kufal
 NAMES = ("GE'EZ source text: 1 Enoch, Jubilees, Sirach, Wisdom, Baruch, 4 Baruch, 1-3 Meqabyan, Canons of Clement, Acts to Revelation; "
          "AMHARIC (EOTC) text: Qalementos, Didesqelya, Tobit, Judith, 1 Esdras (Ezra Kale), 2 Esdras (Ezra Sutuel), Letter of Jeremiah, Prayer of Azariah, Susanna, Bel and the Dragon; "
          "ENGLISH only where no Ge'ez/Amharic is available: Sinodos (Horner), Testament of Our Lord 1-2 (Kidan stand-in), Gessew (Schodde), Apostolic Constitutions and 85 Apostolic Canons (Greek parallel, Abtelis stand-in), Sinodos Arabic and Sahidic recensions, Additions to Esther, Prayer of Manasseh, Psalm 151")
-c = Corpus("ETHIOPIAN", "MTerryJack/ethiopian-canon", "ethiopian", BOOKS, ALIASES)
+c = Corpus("ETHIOPIAN", "mohammedtj/ethiopian-canon", "ethiopian", BOOKS, ALIASES, lang=True)
 c.note = f"Languages: {NAMES}. Translate Ge'ez and Amharic text when speaking."
 c.register(mcp, {
     "read": "Ethiopian Orthodox canon (Enoch, Jubilees, Meqabyan, Sirach, Qalementos, Sinodos and more; mostly Ge'ez or Amharic, translate when speaking): read by book and chapter, or a random verse with no chapter.",

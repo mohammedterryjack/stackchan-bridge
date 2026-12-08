@@ -1,5 +1,6 @@
 """Female awliya MCP: al-Sulami Dhikr al-Niswa and Ibn al-Jawzi Sifat al-Safwa (women), original Arabic, from
-hf://datasets/MTerryJack/female-awliya (OpenITI-derived, CC BY-NC-SA 4.0; read on demand, nothing kept in RAM).
+hf://datasets/mohammedtj/female-awliya (fast byte-range copy of MTerryJack/female-awliya, OpenITI-derived, CC BY-NC-SA 4.0;
+read live via fast_book.py: names and numbers in RAM, text read on demand).
 Tools: sulami_women_people/read/search/random and safwa_women_people/read/search/random. Each call logs via
 mcp_tool_log; an unreachable dataset fails the call aloud. Replies are short parts (~800 chars) for spoken audio."""
 
@@ -8,13 +9,13 @@ from __future__ import annotations
 import re
 
 from app import mcp
-from hf_data import HFTable
+from fast_book import FastBook, deadline, IN_ROWS, rows_arg
 
 import bookmarks
 
 from mcp_tool_log import get_logger, logged, note
 
-REPO = "MTerryJack/female-awliya"
+REPO = "mohammedtj/female-awliya"
 MAX_LIMIT = 5
 PEOPLE_PAGE = 40
 SNIPPET_CHARS = 180
@@ -78,8 +79,9 @@ def _check(q) -> None:
     log.info(f"{REPO} rows={rows} rabia_bios={rabia}")
 
 
-_q = HFTable(REPO, "women saints", {"t": lambda src, cols: "SELECT id, book_key, book, book_ar, author, number, name_ar, part, text_ar, "
-             + NORM_SQL.format(c="text_ar") + " AS nt, " + NORM_SQL.format(c="name_ar") + " AS nn FROM " + src}, on_ready=_check).q
+_fb = FastBook(REPO, "women saints", {"t": "SELECT r, id, book_key, book, book_ar, author, number, name_ar, part, len_text_ar, "
+               + NORM_SQL.format(c="name_ar") + " AS nn FROM {src}"}, on_ready=_check)
+_q = _fb.q
 
 
 def _norm(s: str) -> str:
@@ -144,14 +146,15 @@ def _read_impl(book: str, person: str, part: int, mark: bool = False) -> str:
     n, p = _find(book, person), int(part)
     last = _q("SELECT max(number) FROM t WHERE book_key = ?", [book])[0][0]
     rows = _q(
-        "SELECT id, name_ar, text_ar, (SELECT max(part) FROM t WHERE book_key = ? AND number = ?) "
+        "SELECT id, name_ar, r, (SELECT max(part) FROM t WHERE book_key = ? AND number = ?) "
         "FROM t WHERE book_key = ? AND number = ? AND part = ?",
         [book, n, book, n, p],
     )
     if not rows:
         m = _q("SELECT max(part) FROM t WHERE book_key = ? AND number = ?", [book, n])[0][0]
         raise ValueError(f"part {p} is out of range: entry {n} has parts 1 to {m}.")
-    rid, name, txt, m = rows[0]
+    rid, name, r, m = rows[0]
+    txt = _fb.texts([r], deadline())[r]["text_ar"]
     note(rid)
     pref = meta["prefix"]
     nxt = f"{pref}_read(person='{n}', part={p + 1})" if p < m else (
@@ -204,14 +207,16 @@ def _search_impl(book: str, query: str, limit: int) -> str:
     terms = _terms(query)
     if not terms:
         raise ValueError(f"query {query!r} has no Arabic letters or known English words.")
-    pats = [re.escape(x) for x in terms]
-    where = " AND ".join("contains(nt, ?)" for _ in terms)
-    score = " + ".join("len(regexp_extract_all(nt, ?))" for _ in terms)
-    rows = _q(
-        f"SELECT id, number, part, name_ar, nt FROM t WHERE book_key = ? AND {where} "
-        f"ORDER BY ({score}) DESC, number, part LIMIT ?",
-        [book] + terms + pats + [int(limit)],
-    )
+    dl = deadline()
+    hits = _fb.find("nt", [re.escape(x) for x in terms], dl)
+    if None in hits:
+        raise ValueError(f"{terms[hits.index(None)]!r} is in almost every passage; add a rarer word.")
+    common = set.intersection(*(set(h) for h in hits))
+    found = {r[0]: r[1:] for r in _q("SELECT r, id, number, part, name_ar FROM t WHERE book_key = ? AND " + IN_ROWS,
+                                     [book, rows_arg(common)])}
+    top = sorted(found, key=lambda r: (-sum(h[r] for h in hits), found[r][1], found[r][2]))[:int(limit)]
+    txt = _fb.texts(top, dl)
+    rows = [(*found[r], _norm(txt[r]["text_ar"])) for r in top]
     note(*[r[0] for r in rows])
     if not rows:
         return f"No passage in {book} contains all of {terms}. Try fewer words or {meta['prefix']}_read()."
@@ -228,7 +233,7 @@ def _search_impl(book: str, query: str, limit: int) -> str:
 
 def _random_impl(book: str) -> str:
     n, p = _q(
-        "SELECT number, part FROM t WHERE book_key = ? AND length(text_ar) > 400 ORDER BY random() LIMIT 1",
+        "SELECT number, part FROM t WHERE book_key = ? AND len_text_ar > 400 ORDER BY random() LIMIT 1",
         [book],
     )[0]
     return _read_impl(book, str(n), p)

@@ -1,10 +1,11 @@
-"""Rumi Mathnawi MCP: on-demand reads of hf://datasets/MTerryJack/rumi-mathnawi (Nicholson English, Books I-VI)."""
+"""Rumi Mathnawi MCP: live reads of hf://datasets/mohammedtj/rumi-mathnawi (Nicholson English, Books I-VI; fast byte-range
+copy of MTerryJack/rumi-mathnawi, read through fast_book.py)."""
 from __future__ import annotations
 
 import re
 
 from app import mcp
-from hf_data import HFTable
+from fast_book import FastBook, deadline, top_bm25
 
 import bookmarks
 
@@ -13,7 +14,8 @@ MAX_LIMIT = 5
 PAGE_CHARS = 1400
 SNIPPET_CHARS = 160
 
-_q = HFTable("MTerryJack/rumi-mathnawi", "Rumi's Mathnawi", {"rumi": "SELECT book, section, verse_start, verse_end, text_en FROM {src}"}).q
+_fb = FastBook("mohammedtj/rumi-mathnawi", "Rumi's Mathnawi", {"rumi": "SELECT r, book, section, verse_start, verse_end, len_text_en, dl FROM {src}"})
+_q = _fb.q
 
 
 def _ref(book: int, a: int, b: int) -> str:
@@ -25,10 +27,12 @@ def _speak(text: str) -> str:
 
 
 def _page(book: int, start_verse: int) -> str:
-    rows = _q(
-        "SELECT section, verse_start, verse_end, text_en FROM rumi WHERE book = ? AND verse_end >= ? ORDER BY verse_start LIMIT 8",
+    meta = _q(
+        "SELECT section, verse_start, verse_end, r FROM rumi WHERE book = ? AND verse_end >= ? ORDER BY verse_start LIMIT 8",
         [book, start_verse],
     )
+    txt = _fb.texts([m[3] for m in meta], deadline()) if meta else {}
+    rows = [(sec, vs, ve, txt[r]["text_en"]) for sec, vs, ve, r in meta]
     if not rows:
         last = _q("SELECT max(verse_end) FROM rumi WHERE book = ?", [book])[0][0]
         raise LookupError(f"Book {book} has verses 1 to {last}.")
@@ -91,19 +95,15 @@ def _search_impl(query: str, limit: int) -> str:
     terms = _terms(q)
     if not terms:
         raise ValueError("query must contain letters or numbers.")
-    pats = [r"\b" + re.escape(t) + r"\b" for t in terms]
-    tf_cols = ", ".join(f"len(regexp_extract_all(lt, ?)) AS tf{i}" for i in range(len(terms)))
-    where = " AND ".join(f"tf{i} > 0" for i in range(len(terms)))
-    df_cols = ", ".join(f"count(*) FILTER (WHERE tf{i} > 0)" for i in range(len(terms)))
-    base = f"WITH d AS (SELECT book, verse_start, verse_end, text_en, lt, len(string_split(lt, ' ')) AS dl, {tf_cols} FROM (SELECT *, lower(text_en) AS lt FROM rumi))"
-    stats = _q(f"{base} SELECT count(*), avg(dl), {df_cols} FROM d", pats)[0]
-    n, avgdl, dfs = stats[0], stats[1], stats[2:]
-    idf = [__import__("math").log(1 + (n - df + 0.5) / (df + 0.5)) for df in dfs]
-    score = " + ".join(f"{idf[i]!r} * tf{i} * 2.2 / (tf{i} + 1.2 * (0.25 + 0.75 * dl / {avgdl!r}))" for i in range(len(terms)))
-    rows = _q(
-        f"{base} SELECT book, verse_start, verse_end, text_en FROM d WHERE {where} ORDER BY ({score}) + CASE WHEN contains(lt, ?) THEN 1.0 ELSE 0 END DESC, book, verse_start LIMIT ?",
-        pats + [q.lower(), limit],
-    )
+    dl = deadline()
+    hits = _fb.find("lt", [r"\b" + re.escape(t) + r"\b" for t in terms], dl, re.ASCII)
+    if None in hits:
+        raise ValueError(f"{terms[hits.index(None)]!r} is in almost every passage; add a rarer word.")
+    meta = {r: (b, a, e, d) for r, b, a, e, d in _q("SELECT r, book, verse_start, verse_end, dl FROM rumi", [])}
+    ql = q.lower()
+    top, txt = top_bm25(_fb, hits, {r: m[3] for r, m in meta.items()}, limit, lambda r: (meta[r][0], meta[r][1]), dl,
+                        None if terms == [ql] else (lambda r, t: ql in t["text_en"].lower()))
+    rows = [(*meta[r][:3], txt[r]["text_en"]) for r in top]
     if not rows:
         return f"No passages mention {q!r}."
     def snip(t: str) -> str:
@@ -112,7 +112,8 @@ def _search_impl(query: str, limit: int) -> str:
 
 
 def _random_impl() -> str:
-    b, a, e, sec, t = _q("SELECT book, verse_start, verse_end, section, text_en FROM rumi WHERE length(text_en) > 200 ORDER BY random() LIMIT 1", [])[0]
+    b, a, e, sec, r = _q("SELECT book, verse_start, verse_end, section, r FROM rumi WHERE len_text_en > 200 ORDER BY random() LIMIT 1", [])[0]
+    t = _fb.texts([r], deadline())[r]["text_en"]
     head = f"{sec}. " if sec else ""
     return f"{head}{_speak(t)} {_ref(b, a, e)}\nNext: rumi_read(book={b}, verse={e + 1})"
 

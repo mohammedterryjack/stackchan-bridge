@@ -1,4 +1,5 @@
-"""Hadith commentary MCP: Ibn Abi Jamrah's Bahjat al-Nufus (Arabic) via on-demand reads of hf://datasets/MTerryJack/bahjat-al-nufus.
+"""Hadith commentary MCP: Ibn Abi Jamrah's Bahjat al-Nufus (Arabic) via live reads of hf://datasets/mohammedtj/bahjat-al-nufus
+(fast byte-range copy of MTerryJack/bahjat-al-nufus, read through fast_book.py).
 Every call logs one line to stderr (tool, args, row ids, ms, error) via mcp_tool_log; if Hugging Face cannot be reached the call fails with a spoken error."""
 from __future__ import annotations
 
@@ -6,13 +7,13 @@ import math
 import re
 
 from app import mcp
-from hf_data import HFTable
+from fast_book import FastBook, deadline, top_bm25
 
 import bookmarks
 
 from mcp_tool_log import get_logger, logged, note
 
-REPO = "MTerryJack/bahjat-al-nufus"
+REPO = "mohammedtj/bahjat-al-nufus"
 MAX_LIMIT = 5
 HADITH_CHARS = 500
 PAGE_CHARS = 1000
@@ -42,8 +43,9 @@ def _check(q) -> None:
     log.info(f"{REPO} rows={n} hadith_number={lo}-{hi}")
 
 
-_q = HFTable(REPO, "Bahjat al-Nufus", {"bahja": lambda src, cols: "SELECT hadith_number, covers, bukhari_number, hadith_ar, commentary_ar, volume, alignment_confidence, "
-             + NORM_SQL.format(c="hadith_ar || ' ' || commentary_ar") + " AS nt FROM " + src}, on_ready=_check).q
+_fb = FastBook(REPO, "Bahjat al-Nufus", {"bahja": "SELECT r, hadith_number, covers, bukhari_number, volume, alignment_confidence, dl FROM {src}"},
+               on_ready=_check)
+_q = _fb.q
 
 
 def _norm(s: str) -> str:
@@ -70,13 +72,14 @@ def _read_impl(hadith_number: int, part: int, mark: bool = False) -> str:
     lo, hi = _q("SELECT min(hadith_number), max(hadith_number) FROM bahja", [])[0]
     if not lo <= n <= hi:
         raise ValueError(f"hadith_number {n} is out of range: Bahjat al-Nufus has hadith {lo} to {hi}.")
-    rows = _q("SELECT hadith_number, covers, bukhari_number, hadith_ar, commentary_ar, volume, alignment_confidence FROM bahja WHERE hadith_number <= ? ORDER BY hadith_number DESC LIMIT 1", [n])
-    hn, cov, bk, had, com, vol, conf = rows[0]
+    rows = _q("SELECT hadith_number, covers, bukhari_number, r, volume, alignment_confidence FROM bahja WHERE hadith_number <= ? ORDER BY hadith_number DESC LIMIT 1", [n])
+    hn, cov, bk, r, vol, conf = rows[0]
     a, b = (int(x) for x in (cov.split("-") + [cov])[:2])
     if not a <= n <= b:
         raise LookupError(f"Hadith {n} is not in the dataset (nearest below is hadith {cov}). Try bahjat_read(hadith_number={hn}).")
     note(hn)
-    com = _speak(com)
+    t = _fb.texts([r], deadline())[r]
+    had, com = t["hadith_ar"], _speak(t["commentary_ar"])
     pages = max(1, math.ceil(len(com) / PAGE_CHARS))
     if not 1 <= p <= pages:
         raise ValueError(f"part {p} is out of range: hadith {cov} commentary has parts 1 to {pages}.")
@@ -121,20 +124,16 @@ def _search_impl(query: str, limit: int) -> str:
     terms = _terms(q)
     if not terms:
         raise ValueError(f"query {q!r} has no Arabic letters, numbers or known English topic words.")
-    pats = [re.escape(t) for t in terms]
-    tf_cols = ", ".join(f"len(regexp_extract_all(nt, ?)) AS tf{i}" for i in range(len(terms)))
-    where = " AND ".join(f"tf{i} > 0" for i in range(len(terms)))
-    df_cols = ", ".join(f"count(*) FILTER (WHERE tf{i} > 0)" for i in range(len(terms)))
-    base = f"WITH d AS (SELECT hadith_number, covers, volume, alignment_confidence, nt, len(string_split(nt, ' ')) AS dl, {tf_cols} FROM bahja)"
-    stats = _q(f"{base} SELECT count(*), avg(dl), {df_cols} FROM d", pats)[0]
-    n, avgdl, dfs = stats[0], stats[1], stats[2:]
-    idf = [math.log(1 + (n - df + 0.5) / (df + 0.5)) for df in dfs]
-    score = " + ".join(f"{idf[i]!r} * tf{i} * 2.2 / (tf{i} + 1.2 * (0.25 + 0.75 * dl / {avgdl!r}))" for i in range(len(terms)))
+    dl = deadline()
+    hits = _fb.find("nt", [re.escape(t) for t in terms], dl)
+    if None in hits:
+        raise ValueError(f"{terms[hits.index(None)]!r} is in almost every hadith; add a rarer word.")
+    meta = {r[0]: r[1:] for r in _q("SELECT r, hadith_number, covers, volume, alignment_confidence, dl FROM bahja", [])}
     phrase = " ".join(terms)
-    rows = _q(
-        f"{base} SELECT hadith_number, covers, volume, alignment_confidence, nt FROM d WHERE {where} ORDER BY ({score}) + CASE WHEN contains(nt, ?) THEN 1.0 ELSE 0 END DESC, hadith_number LIMIT ?",
-        pats + [phrase, int(limit)],
-    )
+    nt = lambda t: _norm(t["hadith_ar"] + " " + t["commentary_ar"])  # noqa: E731
+    top, txt = top_bm25(_fb, hits, {r: m[4] for r, m in meta.items()}, int(limit), lambda r: meta[r][0], dl,
+                        (lambda r, t: phrase in nt(t)) if len(terms) > 1 else None)
+    rows = [(*meta[r][:4], nt(txt[r])) for r in top]
     note(*[r[0] for r in rows])
     if not rows:
         return f"No hadith or commentary contains all of {terms} (searched as {phrase!r}). Try fewer or other Arabic words, or bahjat_read()."

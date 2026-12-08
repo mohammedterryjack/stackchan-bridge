@@ -1,6 +1,7 @@
 """Stack-chan's own MCP tools in ONE process: each module registers its tools on app.mcp when imported (the import
-order is the order Xiaozhi lists them). Book data is read on demand from Hugging Face (hf_data.py); nothing is
-preloaded. At startup a background thread opens every dataset and logs loudly if one is unreachable."""
+order is the order Xiaozhi lists them). Book data is read live from Hugging Face (fast_book.py: each book's small layout,
+names and word list are loaded once, text is read on demand). At startup background threads open every dataset and log
+loudly if one is unreachable."""
 import os
 import threading
 
@@ -36,12 +37,14 @@ import recipes_server  # noqa: F401
 import japanese_server  # noqa: F401
 import bridge_logs_server  # noqa: F401
 from app import mcp
+import fast_book
 from hf_data import warm_all
 
 if __name__ == "__main__":
     warm = os.environ.get("STACKCHAN_WARM", "all")  # tools/sc_t.py and tools/toollist.py run one call per process
     if warm == "all":
         threading.Thread(target=warm_all, name="hf-warm", daemon=True).start()
+        fast_book.warm_all()
     elif warm != "none":
         raise SystemExit(f"STACKCHAN_WARM must be all or none, not {warm!r}")
     mcp.run(transport="stdio", show_banner=False)

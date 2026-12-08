@@ -1,6 +1,6 @@
 """Japanese learning MCP for Stack-chan's English TTS voice: every reply is ASCII romaji, English first then Japanese.
-Tools: japanese_word (live jisho.org lookup, small in-memory cache), japanese_phrase (hf://datasets/MTerryJack/japanese-phrases, Tatoeba eng-jpn CC BY 2.0 FR, read on demand, nothing
-kept in RAM) and japanese_to_romaji (fugashi + unidic-lite baked into the image). Fails loudly; no fallbacks."""
+Tools: japanese_word (live jisho.org lookup, small in-memory cache), japanese_phrase (hf://datasets/mohammedtj/japanese-phrases, fast byte-range copy of MTerryJack/japanese-phrases, Tatoeba eng-jpn
+CC BY 2.0 FR, read live via fast_book.py: topics and levels in RAM, phrases read on demand) and japanese_to_romaji (fugashi + unidic-lite baked into the image). Fails loudly; no fallbacks."""
 
 from __future__ import annotations
 
@@ -9,12 +9,12 @@ import time
 
 import stackchan_http as sh
 from app import mcp
-from hf_data import HFTable
+from fast_book import FastBook, deadline, IN_ROWS, rows_arg
 
 from japanese_romaji import has_japanese, kana_to_romaji, to_romaji
 from mcp_tool_log import get_logger, logged, note
 
-REPO = "MTerryJack/japanese-phrases"
+REPO = "mohammedtj/japanese-phrases"
 MIN_ROWS = 100_000
 JISHO = "https://jisho.org/api/v1/search/words"
 CACHE_TTL = 900
@@ -31,13 +31,20 @@ def _check(q) -> None:
     rows = q("SELECT count(*) FROM t")[0][0]
     if rows < MIN_ROWS:
         raise RuntimeError(f"{REPO} has only {rows} rows (expected >= {MIN_ROWS})")
-    bad = q("SELECT count(*) FROM t WHERE NOT regexp_full_match(romaji, '[\\x20-\\x7E]+')")[0][0]
+    bad = q("SELECT count(*) FROM t WHERE NOT romaji_ascii")[0][0]  # regexp_full_match(romaji, '[\\x20-\\x7E]+'), worked out at build time
     if bad:
         raise RuntimeError(f"{REPO} has {bad} romaji rows with non-ASCII text")
     log.info(f"{REPO} rows={rows}")
 
 
-_q = HFTable(REPO, "Japanese phrases", {"t": "SELECT id, english, romaji, topic, level, lower(english) AS le FROM {src}"}, on_ready=_check).q
+_fb = FastBook(REPO, "Japanese phrases", {"t": "SELECT r, id, topic, level, len_english, romaji_ascii FROM {src}"}, on_ready=_check)
+_q = _fb.q
+
+
+def _with_text(meta: list) -> list:
+    """(id, english, romaji) for meta rows (r, id), phrases read on demand."""
+    txt = _fb.texts([m[0] for m in meta], deadline()) if meta else {}
+    return [(i, txt[r]["english"], txt[r]["romaji"]) for r, i in meta]
 
 
 def _say(english: str, romaji: str) -> str:
@@ -81,9 +88,9 @@ def _phrase_random(topic: str | None = None, level: str | None = "beginner") -> 
     if lv:
         where.append("level = ?")
         params.append(lv)
-    rows = _q("SELECT id, english, romaji FROM t" + (" WHERE " + " AND ".join(where) if where else "")
-              + " USING SAMPLE 1 ROWS", params) if not where else _q(
-        "SELECT id, english, romaji FROM t WHERE " + " AND ".join(where) + " ORDER BY random() LIMIT 1", params)
+    rows = _with_text(_q("SELECT r, id FROM t" + (" WHERE " + " AND ".join(where) if where else "")
+                         + " USING SAMPLE 1 ROWS", params) if not where else _q(
+        "SELECT r, id FROM t WHERE " + " AND ".join(where) + " ORDER BY random() LIMIT 1", params))
     if not rows:
         raise ValueError(f"no phrase for topic={topic!r} level={level!r}")
     return _fmt_rows(rows)
@@ -98,10 +105,16 @@ def _phrase_search(query: str, limit: int = 3, level: str | None = None) -> str:
     lv = _level(level)
     lvl, lp = (" AND level = ?", [lv]) if lv else ("", [])
     pats = [r"\b" + re.escape(w) + r"\b" for w in words]
+    dl = deadline()
     for col in ("le", "romaji"):
-        rows = _q(
-            f"SELECT id, english, romaji FROM t WHERE " + " AND ".join(f"regexp_matches({col}, ?)" for _ in pats)
-            + lvl + " ORDER BY length(english), id LIMIT ?", pats + lp + [int(limit)])
+        hits = _fb.find(col, pats, dl, re.ASCII)
+        if None in hits:
+            raise ValueError(f"{words[hits.index(None)]!r} is in almost every phrase; add a rarer word.")
+        common = set.intersection(*(set(h) for h in hits))
+        if not common:
+            continue
+        rows = _with_text(_q("SELECT r, id FROM t WHERE " + IN_ROWS + lvl + " ORDER BY len_english, id LIMIT ?",
+                             [rows_arg(common)] + lp + [int(limit)]))
         if rows:
             return _fmt_rows(rows)
     return (f"No phrase contains all of {words}. Try fewer words, japanese_word for a single word, or "

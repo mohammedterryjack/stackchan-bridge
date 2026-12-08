@@ -1,5 +1,6 @@
 """Sufi classics MCP: al-Ghazali's Ihya Ulum al-Din, Ibn Arabi's al-Futuhat al-Makkiyya and Abd al-Qadir al-Jilani's
-al-Ghunya, original Arabic, from hf://datasets/MTerryJack/sufi-classics (OpenITI-derived, CC BY-NC-SA 4.0; read on demand).
+al-Ghunya, original Arabic, from hf://datasets/mohammedtj/sufi-classics (fast byte-range copy of MTerryJack/sufi-classics, OpenITI-derived, CC BY-NC-SA 4.0;
+read live via fast_book.py: chapter titles in RAM, text read on demand).
 One tool set per author (ghazali_*, ibnarabi_*, jilani_*): _contents, _read, _search, _random. Each call logs one stderr
 line via mcp_tool_log; an unreachable dataset fails the call aloud."""
 
@@ -8,13 +9,13 @@ from __future__ import annotations
 import re
 
 from app import mcp
-from hf_data import HFTable
+from fast_book import FastBook, deadline, IN_ROWS, rows_arg
 
 import bookmarks
 
 from mcp_tool_log import get_logger, logged, note
 
-REPO = "MTerryJack/sufi-classics"
+REPO = "mohammedtj/sufi-classics"
 MAX_LIMIT = 5
 CONTENTS_PAGE = 30
 SNIPPET_CHARS = 180
@@ -60,8 +61,9 @@ def _check(q) -> None:
     log.info(f"{REPO} rows={sum(counts.values())} " + " ".join(f"[{k}]={v}" for k, v in sorted(counts.items())))
 
 
-_q = HFTable(REPO, "Sufi classics", {"t": lambda src, cols: "SELECT id, book_key, book, book_ar, volume_ar, chapter_number, chapter_title_ar, part, text_ar, licence, "
-             + NORM_SQL.format(c="text_ar") + " AS nt FROM " + src}, on_ready=_check).q
+_fb = FastBook(REPO, "Sufi classics", {"t": "SELECT r, id, book_key, book, book_ar, volume_ar, chapter_number, chapter_title_ar, part, "
+               "len_text_ar, licence FROM {src}"}, on_ready=_check)
+_q = _fb.q
 
 
 def _norm(s: str) -> str:
@@ -84,11 +86,12 @@ def _read_impl(pfx: str, chapter: int, part: int, mark: bool = False) -> str:
     last = _q("SELECT max(chapter_number) FROM t WHERE book_key = ?", [bk])[0][0]
     if not 1 <= c <= last:
         raise ValueError(f"chapter {c} is out of range: chapters are 1 to {last}. Use {pfx}_contents() to find one.")
-    rows = _q("SELECT id, volume_ar, chapter_title_ar, text_ar, (SELECT max(part) FROM t WHERE book_key = ? AND chapter_number = ?) FROM t WHERE book_key = ? AND chapter_number = ? AND part = ?", [bk, c, bk, c, p])
+    rows = _q("SELECT id, volume_ar, chapter_title_ar, r, (SELECT max(part) FROM t WHERE book_key = ? AND chapter_number = ?) FROM t WHERE book_key = ? AND chapter_number = ? AND part = ?", [bk, c, bk, c, p])
     if not rows:
         n = _q("SELECT max(part) FROM t WHERE book_key = ? AND chapter_number = ?", [bk, c])[0][0]
         raise ValueError(f"part {p} is out of range: chapter {c} has parts 1 to {n}.")
-    rid, vol, title, txt, n = rows[0]
+    rid, vol, title, r, n = rows[0]
+    txt = _fb.texts([r], deadline())[r]["text_ar"]
     note(rid)
     nxt = f"{pfx}_read(chapter={c}, part={p + 1})" if p < n else (f"{pfx}_read(chapter={c + 1})" if c < last else "end of book")
     where = f"{vol} / " if vol else ""
@@ -129,11 +132,16 @@ def _search_impl(pfx: str, query: str, limit: int) -> str:
     terms = _terms(query)
     if not terms:
         raise ValueError(f"query {query!r} has no Arabic letters or known English topic words.")
-    pats = [re.escape(x) for x in terms]
-    where = " AND ".join("contains(nt, ?)" for _ in terms)
-    score = " + ".join("len(regexp_extract_all(nt, ?))" for _ in terms)
-    rows = _q(f"SELECT id, chapter_number, part, chapter_title_ar, nt FROM t WHERE book_key = ? AND {where} ORDER BY ({score}) DESC, chapter_number, part LIMIT ?",
-              [bk] + terms + pats + [int(limit)])
+    dl = deadline()
+    hits = _fb.find("nt", [re.escape(x) for x in terms], dl)
+    if None in hits:
+        raise ValueError(f"{terms[hits.index(None)]!r} is in almost every passage; add a rarer word.")
+    common = set.intersection(*(set(h) for h in hits))
+    meta = {r[0]: r[1:] for r in _q("SELECT r, id, chapter_number, part, chapter_title_ar FROM t WHERE book_key = ? AND " + IN_ROWS,
+                                    [bk, rows_arg(common)])}
+    top = sorted(meta, key=lambda r: (-sum(h[r] for h in hits), meta[r][1], meta[r][2]))[:int(limit)]
+    txt = _fb.texts(top, dl)
+    rows = [(*meta[r], _norm(txt[r]["text_ar"])) for r in top]
     note(*[r[0] for r in rows])
     if not rows:
         return f"No passage in {label} contains all of {terms}. Try fewer or other words, or {pfx}_read()."
@@ -147,7 +155,7 @@ def _search_impl(pfx: str, query: str, limit: int) -> str:
 
 def _random_impl(pfx: str) -> str:
     bk, _ = AUTHORS[pfx]
-    c, p = _q("SELECT chapter_number, part FROM t WHERE book_key = ? AND length(text_ar) > 800 ORDER BY random() LIMIT 1", [bk])[0]
+    c, p = _q("SELECT chapter_number, part FROM t WHERE book_key = ? AND len_text_ar > 800 ORDER BY random() LIMIT 1", [bk])[0]
     return _read_impl(pfx, c, p)
 
 

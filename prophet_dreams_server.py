@@ -1,5 +1,5 @@
 """Prophet dreams MCP: accounts of people who saw the Prophet (saas) in a dream, original Arabic, from
-hf://datasets/MTerryJack/prophet-dreams (read on demand). dream_number is per source; dreams_search with no query lists them.
+hf://datasets/mohammedtj/prophet-dreams (fast byte-range copy of MTerryJack/prophet-dreams, read live via fast_book.py). dream_number is per source; dreams_search with no query lists them.
 Every call logs one line to stderr (tool, args, row ids, ms, error) via mcp_tool_log; an unreachable dataset fails the call aloud."""
 
 from __future__ import annotations
@@ -8,13 +8,13 @@ import math
 import re
 
 from app import mcp
-from hf_data import HFTable
+from fast_book import FastBook, deadline, top_bm25
 
 import bookmarks
 
 from mcp_tool_log import get_logger, logged, note
 
-REPO = "MTerryJack/prophet-dreams"
+REPO = "mohammedtj/prophet-dreams"
 DEFAULT_SOURCE = "al-Mara'i al-Hisan (Ibn Abi Jamrah)"  # dreams_read without source, kept for compatibility
 MAX_LIMIT = 5
 PAGE_CHARS = 1000
@@ -58,8 +58,9 @@ def _check(q) -> None:
     log.info(f"{REPO} rows={sum(c for _, c in counts)} " + " ".join(f"[{s}]={c}" for s, c in counts))
 
 
-_q = HFTable(REPO, "dreams of the Prophet", {"dreams": lambda src, cols: "SELECT id, source, book_ar, dream_number, covers, topic, ref_ar, text_ar, licence, "
-             + NORM_SQL.format(c="text_ar") + " AS nt FROM " + src}, on_ready=_check).q
+_fb = FastBook(REPO, "dreams of the Prophet", {"dreams": "SELECT r, id, source, book_ar, dream_number, covers, topic, ref_ar, licence, len_text_ar, dl "
+               "FROM {src}"}, on_ready=_check)
+_q = _fb.q
 
 
 def _norm(s: str) -> str:
@@ -129,9 +130,9 @@ def _read_impl(dream_number: int, part: int, source: str | None, mark: bool = Fa
     lo, last = _q("SELECT min(dream_number), max(CAST(split_part(covers, '-', -1) AS INT)) FROM dreams WHERE source = ?", [src])[0]
     if not lo <= n <= last:
         raise ValueError(f"dream_number {n} is out of range: {src} has dreams {lo} to {last}. See dreams_search() for other sources.")
-    rid, dn, cov, topic, ref, txt = _q("SELECT id, dream_number, covers, topic, ref_ar, text_ar FROM dreams WHERE source = ? AND dream_number <= ? ORDER BY dream_number DESC LIMIT 1", [src, n])[0]
+    rid, dn, cov, topic, ref, r = _q("SELECT id, dream_number, covers, topic, ref_ar, r FROM dreams WHERE source = ? AND dream_number <= ? ORDER BY dream_number DESC LIMIT 1", [src, n])[0]
     note(rid)
-    txt = _speak(txt)
+    txt = _speak(_fb.texts([r], deadline())[r]["text_ar"])
     pages = max(1, math.ceil(len(txt) / PAGE_CHARS))
     if not 1 <= p <= pages:
         raise ValueError(f"part {p} is out of range: dream {cov} of {_short(src)} has parts 1 to {pages}.")
@@ -157,20 +158,15 @@ def _search_impl(query: str, limit: int, source: str | None) -> str:
         raise ValueError(f"query {q!r} has no Arabic letters, numbers or known English topic words.")
     src = _resolve(source)
     f, fp = (" AND source = ?", [src]) if src else ("", [])
-    pats = [re.escape(t) for t in terms]
-    tf_cols = ", ".join(f"len(regexp_extract_all(nt, ?)) AS tf{i}" for i in range(len(terms)))
-    where = " AND ".join(f"tf{i} > 0" for i in range(len(terms)))
-    df_cols = ", ".join(f"count(*) FILTER (WHERE tf{i} > 0)" for i in range(len(terms)))
-    base = f"WITH d AS (SELECT id, source, dream_number, covers, nt, len(string_split(nt, ' ')) AS dl, {tf_cols} FROM dreams WHERE true{f})"
-    stats = _q(f"{base} SELECT count(*), avg(dl), {df_cols} FROM d", pats + fp)[0]
-    n, avgdl, dfs = stats[0], stats[1], stats[2:]
-    idf = [math.log(1 + (n - df + 0.5) / (df + 0.5)) for df in dfs]
-    score = " + ".join(f"{idf[i]!r} * tf{i} * 2.2 / (tf{i} + 1.2 * (0.25 + 0.75 * dl / {avgdl!r}))" for i in range(len(terms)))
+    dl = deadline()
+    hits = _fb.find("nt", [re.escape(t) for t in terms], dl)
+    if None in hits:
+        raise ValueError(f"{terms[hits.index(None)]!r} is in almost every dream; add a rarer word.")
+    meta = {r[0]: r[1:] for r in _q(f"SELECT r, id, source, dream_number, covers, dl FROM dreams WHERE true{f}", fp)}
     phrase = " ".join(terms)
-    rows = _q(
-        f"{base} SELECT id, source, dream_number, covers, nt FROM d WHERE {where} ORDER BY ({score}) + CASE WHEN contains(nt, ?) THEN 1.0 ELSE 0 END DESC, source, dream_number LIMIT ?",
-        pats + fp + [phrase, int(limit)],
-    )
+    top, txt = top_bm25(_fb, hits, {r: m[4] for r, m in meta.items()}, int(limit), lambda r: (meta[r][1], meta[r][2]), dl,
+                        (lambda r, t: phrase in _norm(t["text_ar"])) if len(terms) > 1 else None)
+    rows = [(*meta[r][:4], _norm(txt[r]["text_ar"])) for r in top]
     note(*[r[0] for r in rows])
     scope = f" in {_short(src)}" if src else ""
     if not rows:
@@ -182,7 +178,7 @@ def _search_impl(query: str, limit: int, source: str | None) -> str:
 def _random_impl(source: str | None) -> str:
     src = _resolve(source)
     f, fp = (" AND source = ?", [src]) if src else ("", [])
-    s, dn = _q(f"SELECT source, dream_number FROM dreams WHERE length(text_ar) > 300{f} ORDER BY random() LIMIT 1", fp)[0]
+    s, dn = _q(f"SELECT source, dream_number FROM dreams WHERE len_text_ar > 300{f} ORDER BY random() LIMIT 1", fp)[0]
     return _read_impl(dn, 1, s)
 
 
