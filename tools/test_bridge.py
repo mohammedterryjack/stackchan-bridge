@@ -661,6 +661,89 @@ SD.REPO, SD._rev = _sd_repo, _sd_rev
 check("snowden: dataset unreachable is a spoken error on search and read (no fallback)",
       err is not None and "Hugging Face" in err and err2 is not None and "Hugging Face" in err2, f"{err} / {err2}")
 
+# Declassified CIA files: STARGATE on Hugging Face (live, like the book tools) + Internet Archive mirror (stubbed here)
+import cia_files_server as CF
+check("cia files tools registered", hasattr(CF, "cia_files_search") and hasattr(CF, "cia_files_read"))
+_cf_get = CF.sh.get
+GW = "CIA-RDP96-00788R001700210016-5"
+
+class _R:
+    def __init__(self, obj=None, status=200, body=b""):
+        self.status_code, self._obj, self.content = status, obj, body
+    def json(self):
+        return self._obj
+
+def _ia_ok(url, **kw):
+    if "advancedsearch" in url:
+        return _R({"response": {"numFound": 2, "docs": [
+            {"identifier": "cia-readingroom-document-" + GW.lower(), "title": "CIA Reading Room x: ANALYSIS AND ASSESSMENT OF GATEWAY PROCESS", "date": "1983-06-09T00:00:00Z"},
+            {"identifier": "cia-readingroom-document-00017357", "title": "CIA Reading Room 00017357: MKULTRA SUBPROJECT 101", "date": "1959-04-14T00:00:00Z"}]}})
+    if url.endswith("/files"):
+        if "nosuchdoc" in url:
+            return _R({"error": "Couldn't locate item"})
+        return _R({"result": [{"name": "00017357.pdf"}, {"name": "00017357_djvu.txt"}]})
+    if url.endswith("/metadata"):
+        return _R({"result": {"title": "CIA Reading Room 00017357: MKULTRA SUBPROJECT 101", "date": "1959-04-14"}})
+    if url.endswith("_djvu.txt"):
+        return _R(body=b"| al Bl i @ of = a ei wi & a Fal & aa = a j S| Ss ae eee")
+    raise AssertionError(url)
+
+def _ia_down(url, **kw):
+    raise CF.sh.HostUnreachable("archive.org is down")
+
+CF.sh.get = _ia_ok
+_, out, err = timed(lambda: CF._search('"gateway process"', 3))
+check("cia_files_search finds the Gateway Experience assessment first, with id, date, snippet and both sources, under the cap",
+      err is None and out.split("\n")[1].startswith("1. ANALYSIS AND ASSESSMENT OF GATEWAY PROCESS (" + GW + ") [1983-06-09, 29 pages]")
+      and "STARGATE collection" in out and "Internet Archive mirror" in out and "MKULTRA SUBPROJECT 101 (00017357)" in out
+      and out.count(GW) == 1 and "cia_files_read(doc_id=ID" in out and len(out) <= 980, (err or out)[:300])
+_, out, err = timed(lambda: CF._read(GW, 0))
+check("cia_files_read part 0 is an overview of the Gateway report (title, date, pages, opening, parts)",
+      err is None and "ANALYSIS AND ASSESSMENT OF GATEWAY PROCESS (" + GW + ")" in out and "dated 1983-06-09" in out
+      and "29 pages" in out and "Opening:" in out and "part=1)" in out and len(out) <= 980, (err or out)[:300])
+_, out, err = timed(lambda: CF._read(GW.lower(), 1))
+check("cia_files_read part 1 reads the start of the Gateway report (any case id) with page and next part",
+      err is None and "Part 1 of " in out and "page 1 of 29" in out and "Gateway" in out and "part=2)" in out
+      and len(out) <= 980, (err or out)[:300])
+_, _, err = timed(lambda: CF._read(GW, 9999))
+_, _, err2 = timed(lambda: CF._read("nosuchdoc-123", 0))
+_, _, err3 = timed(lambda: CF._read("bad id!", 0))
+check("cia_files_read rejects a bad part, an unknown id and a malformed id loudly",
+      err is not None and "out of range" in str(err) and err2 is not None and "cia_files_search" in str(err2)
+      and err3 is not None and "doesn't look like" in str(err3), f"{err} / {err2} / {err3}")
+_, out, err = timed(lambda: CF._read("00017357", 0))
+check("cia_files_read: a mirror scan with no usable text layer is said so (no live OCR)",
+      err is None and "no usable text layer" in out and "MKULTRA SUBPROJECT 101" in out, (err or out)[:300])
+CF.sh.get = _ia_down
+_, out, err = timed(lambda: CF._search("gateway", 2))
+check("cia_files_search says out loud when the Internet Archive is down (STARGATE still searched)",
+      err is None and "didn't answer, so only the STARGATE" in out and GW[:10] in out, (err or out)[:300])
+_, _, err = timed(lambda: CF._read("00017357", 0))
+check("cia_files_read of a non-STARGATE id with the mirror down is a spoken error",
+      err is not None and "didn't answer" in err, str(err))
+_cf_hq = CF._range  # CIA reads byte ranges of data/*.bin
+def _hf_down(path, *a):
+    raise RuntimeError("I can't reach the CIA STARGATE dataset on Hugging Face right now. Try again in a minute.")
+CF._range = _hf_down
+_, _, err = timed(lambda: CF._search("gateway", 2))
+_, _, err2 = timed(lambda: CF._read(GW, 0))
+CF._range = _cf_hq
+check("cia files: Hugging Face down with the mirror down / on read is loud (no silent switch to the mirror)",
+      err is not None and "Hugging Face" in err and err2 is not None and "Hugging Face" in err2, f"{err} / {err2}")
+CF.sh.get = _cf_get
+
+# Typical lookup, search -> read: take the id from the first STARGATE hit and read that document's overview and part 1
+CF.sh.get = _ia_ok
+_, out, err = timed(lambda: CF._search('"gateway experience"', 3))
+import re as _re
+_m = _re.search(r"^1\. .*\((CIA-[A-Z0-9-]+)\)", out or "", _re.M)
+_hit = _m.group(1) if _m else None
+_, ov, e0 = timed(lambda: CF._read(_hit, 0)) if _hit else (0, None, "no hit")
+_, p1, e1 = timed(lambda: CF._read(_hit, 1)) if _hit else (0, None, "no hit")
+check("cia files typical lookup: search 'gateway experience' -> first hit id -> read overview -> read part 1 (says parts left)",
+      err is None and _hit == GW and e0 is None and f"({GW})" in ov and "part=1)" in ov and e1 is None
+      and "Part 1 of " in p1 and "parts left" in p1 and "part=2)" in p1, f"{_hit} / {err or e0 or e1 or p1}"[:300])
+
 # Epstein files: Hugging Face dataset mohammedtj/epstein-files, read live with small parallel range reads (no scan)
 import re as _re
 import epstein_server as EP
