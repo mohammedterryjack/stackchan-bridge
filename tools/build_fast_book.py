@@ -81,6 +81,9 @@ SPECS = {
                           fields={"lt": ("lower(CASE WHEN lang = 'en' THEN text ELSE '' END)", "ascii"),
                                   "nt": (AR("CASE WHEN lang = 'ar' THEN text ELSE '' END"), "ar")},
                           derived={"dl": "len(string_split(text, ' '))", "len_text": "length(text)"}),
+    "maliki-khalil": dict(order="id", meta="id, doc_id, bab, title, part, parts, source_url", text=["text"],
+                          fields={"nt": (AR("text"), "ar")},
+                          derived={"dl": "len(string_split(text, ' '))", "len_text": "length(text)"}),
     # zine_search answers the first sections that match, so its rows keep the source's order
     "hacker-zines": dict(order="file_row_number", meta="id, zine, issue, article, title, author, chunk_idx, source_url",
                          text=["text"], fields={"lt": ("lower(text)", "alnum")}, derived={"len_text": "length(text)"}),

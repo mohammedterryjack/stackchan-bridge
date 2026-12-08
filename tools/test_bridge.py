@@ -843,9 +843,9 @@ check("zine_search: a two-word phrase answers with 3 checked hits in under 5 s",
 t_g, out, err = timed(lambda: GO.c.search_impl("good shepherd", None, 2))
 check("gospel_search: phrase verses first, with the match count", err is None and out.startswith("3 verses match") and "good shepherd" in out.lower(),
       (err or out)[:200] + f" {t_g:.1f}s")
-# Maliki fiqh: the Risala (English + Arabic, mohammedtj/maliki-risala)
-import risala_server as RI
-RI._fb.ensure()
+# Maliki fiqh: the Risala and Mukhtasar Khalil (mohammedtj/maliki-*)
+import risala_server as RI, khalil_server as KH
+RI._fb.ensure(); KH.book.fb.ensure()
 for _q, _want in (("zakat on gold", "(25.6)"), ("combining prayers when travelling", "Joining prayers (12.6)"), ("divorce waiting period", "(33.1)"),
                   ("inheritance shares of daughters", "Daughters (39.7)"), ("wudu", "(2.1)")):
     t_q, out, err = timed(lambda: RI._search_impl(_q, 3))
@@ -863,6 +863,11 @@ _, _, err = timed(lambda: RI._read_impl("99.1", 1, "en"))
 check("risala_read: an unknown chapter is a spoken range error", err is not None and "out of range" in err, str(err)[:200])
 _, out, err = timed(lambda: RI._contents_impl(25, None))
 check("risala_contents lists a chapter's sections with the book's own numbers", err is None and "25.6: On Money" in out, (err or out)[:300])
+t_q, out, err = timed(lambda: KH.book.search("zakat on gold", 3))
+check("khalil_search maps English words to Arabic and answers in under 4.5 s", err is None and "khalil_read(doc_id='" in out and "الزكاة" in out and t_q < 4.5,
+      (err or out)[:300] + f" {t_q:.1f}s")
+t_q, out, err = timed(lambda: KH.book.read("45"))
+check("khalil_read answers with the text, part count and next call in under 3 s", err is None and "Part 1/" in out and "Next: " in out and t_q < 3.0, (err or out)[:300] + f" {t_q:.1f}s")
 _nb = FB.FastBook("mohammedtj/no-such-book-dataset", "test book", {"t": "SELECT * FROM {src}"})
 FB.BOOKS.remove(_nb)
 _, _, err = timed(lambda: _nb.q("SELECT count(*) FROM t"))
