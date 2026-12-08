@@ -29,6 +29,7 @@ import ahmed_saad_server  # noqa: F401
 import naqshbandi_server  # noqa: F401
 import zakat_server  # noqa: F401
 import snowden_server  # noqa: F401
+import epstein_server  # noqa: F401
 import youtube_video_server  # noqa: F401
 import recipes_server  # noqa: F401
 import japanese_server  # noqa: F401

@@ -661,5 +661,68 @@ SD.REPO, SD._rev = _sd_repo, _sd_rev
 check("snowden: dataset unreachable is a spoken error on search and read (no fallback)",
       err is not None and "Hugging Face" in err and err2 is not None and "Hugging Face" in err2, f"{err} / {err2}")
 
+# Epstein files: Hugging Face dataset mohammedtj/epstein-files, queried live like the book tools
+import re as _re
+import epstein_server as EP
+check("epstein tools registered", hasattr(EP, "epstein_search") and hasattr(EP, "epstein_read"))
+EP._warm()  # the bridge does this in the background at start-up (revision and file footers)
+# one typical lookup, search through to read: "maxwell" -> id of the first hit -> overview -> part 1 -> part 2
+_, out, err = timed(lambda: EP._search("maxwell", 3))
+hits = [l for l in (out or "").split("\n") if _re.match(r"\d\. ", l)]
+eid = (_re.search(r"^1\. .+? \(([^()\s]+)\) \[", hits[0]) if hits else None)
+check("epstein_search: each hit has a short title, its id, source/date and a snippet; a count, the read hint and the "
+      "'being named' note, under the reply cap",
+      err is None and 'match "maxwell"' in out and len(hits) == 3
+      and all(_re.match(r"\d\. .{3,63} \([^()\s]+\) \[.+\] - .{5,}", h) for h in hits)
+      and "epstein_read(doc_id=ID" in out and "does not imply wrongdoing" in out and len(out) <= 980,
+      (err or out)[:300])
+_, ov, e0 = timed(lambda: EP._read(eid.group(1), 0)) if eid else (0, None, "no id in the first hit")
+check("lookup: the id from the first search hit goes straight into epstein_read (overview: title, source, date, opening, part count)",
+      e0 is None and f"({eid.group(1)})" in ov and "Opening: " in ov and "Full text: epstein_read(doc_id='" in ov
+      and _re.search(r"\d+ parts?\.", ov) and len(ov) <= 980, (e0 or ov or "")[:300])
+m = _re.search(r"(\d+) parts?\.", ov or "")
+np_ = int(m.group(1)) if m else -1
+_, p1, e1 = timed(lambda: EP._read(eid.group(1), 1)) if eid else (0, None, "no id")
+check("lookup: part 1 pages through the text and says how many parts are left and what to call next",
+      e1 is None and f"Part 1 of {np_}:" in (p1 or "")
+      and (_re.search(rf"Next: {np_ - 1} parts? left: epstein_read\(doc_id='{_re.escape(eid.group(1))}', part=2\)", p1)
+           if np_ > 1 else "Next: end of document" in p1)
+      and len(p1 or "") <= 980, (e1 or p1 or "")[:300])
+_, pl, el = timed(lambda: EP._read("gov.uscourts.nysd.447706.1.0", 25))
+_, pc_, ec = timed(lambda: EP._read("efta00000001", 1))
+_slow = "too slow to finish"  # a loud, spoken "too slow, try again" is the designed answer when Hugging Face lags past the 8 s budget
+check("epstein_read: the last part says end of document",
+      (el is None and "Part 25 of 25:" in pl and "Next: end of document" in pl) or (el is not None and _slow in el), (el or pl)[:300])
+check("epstein_read: an id in any case works",
+      (ec is None and "EFTA00000001" in pc_) or (ec is not None and _slow in ec), (ec or pc_)[:300])
+_, out, err = timed(lambda: EP._search('"flight logs"', 3))
+# a phrase needs the ranking plus the text of the best candidates: at the edge of the 8 s pipe budget from the bridge, so a
+# loud "too slow, try again" is an accepted answer here (it is the designed failure), a wrong answer is not
+check("epstein_search: a quoted phrase says 'at least N' (it checks the best-ranked) and finds the phrase, or says loudly it was too slow",
+      (err is None and "at least " in out and "contain all its words" in out and "flight logs" in out.lower())
+      or (err is not None and "too slow to finish" in err), (err or out)[:300])
+_, out, err = timed(lambda: EP._search("the and", 3))
+check("epstein_search: words in nearly every document are refused with a spoken 'too common, add a rarer word'",
+      err is not None and "too common" in err and "rarer word" in err, (err or out)[:300])
+_, out, err = timed(lambda: EP._search("zzzzqqqq", 3))
+check("epstein_search: no match is a plain sentence, not an error",
+      err is None and out.startswith('No document in the official Epstein releases matches "zzzzqqqq"'), (err or out)[:200])
+_, _, err = timed(lambda: EP._read("gov.uscourts.nysd.447706.1.0", 99))
+_, _, err2 = timed(lambda: EP._read("no-such-doc", 0))
+_, _, err3 = timed(lambda: EP._search("   ", 3))
+_, _, err4 = timed(lambda: EP._search("maxwell", 99))
+_, _, err5 = timed(lambda: EP._read("", 0))
+check("epstein: a bad part, unknown document, empty query, bad limit and empty id are loud, clear errors",
+      err is not None and "out of range" in err and "1 to 25" in err and err2 is not None and "epstein_search" in err2
+      and err3 is not None and "what to search for" in err3 and err4 is not None and "between 1 and 5" in err4
+      and err5 is not None and "which document" in err5, f"{err} / {err2} / {err3} / {err4} / {err5}")
+_ep_repo, _ep_rev = EP.REPO, EP._rev
+EP.REPO, EP._rev = "mohammedtj/no-such-epstein-dataset", None
+_, _, err = timed(lambda: EP._search("maxwell island", 3))
+_, _, err2 = timed(lambda: EP._read("EFTA00000001", 1))
+EP.REPO, EP._rev = _ep_repo, _ep_rev
+check("epstein: dataset unreachable is a spoken error on search and read (no fallback)",
+      err is not None and "Hugging Face" in err and err2 is not None and "Hugging Face" in err2, f"{err} / {err2}")
+
 print(f"test_bridge: {len(FAILS)} failed" if FAILS else "test_bridge: all passed")
 os._exit(1 if FAILS else 0)  # don't wait for the stalled test servers' worker threads

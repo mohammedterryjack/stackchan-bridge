@@ -143,3 +143,6 @@ stackchan|zakat_calculate|{"currency":"GBP","nisab":"gold","as_of":"2026-12-05",
 stackchan|snowden_search|{"query":"xkeyscore","limit":3}
 stackchan|snowden_read|{"doc_id":"c2eec9","part":0}
 stackchan|snowden_read|{"doc_id":"c2eec9","part":1}
+stackchan|epstein_search|{"query":"maxwell","limit":3}
+stackchan|epstein_read|{"doc_id":"DOJ-OGR-00022802","part":0}
+stackchan|epstein_read|{"doc_id":"DOJ-OGR-00022802","part":1}
