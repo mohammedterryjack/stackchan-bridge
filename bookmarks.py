@@ -69,6 +69,13 @@ def _zine(pos: str) -> dict:
     return {"id": p}
 
 
+def _doc_part(pos: str) -> dict:
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)(?:\D+(\d+))?\s*", pos)
+    if not m:
+        raise ValueError("position must look like '26.3' or '26.3 part 2' (chapter.section, then the part)")
+    return {"doc_id": m.group(1), "part": int(m.group(2) or 1)}
+
+
 # key: (spoken label, read tool, aliases, position parser, position help)
 BOOKS: dict[str, tuple] = {
     "quran": ("the Quran", "quran_read", ("koran", "qur'an", "quran"), _quran, "surah:ayah, e.g. 2:255"),
@@ -86,6 +93,7 @@ BOOKS: dict[str, tuple] = {
     "hilya": ("Hilyat al-Awliya", "hilya_read", ("hilyat al-awliya", "hilya", "abu nuaym", "abu nu'aym"), _nums("person", "part", defaults={"part": 1}, as_str=("person",)), "entry and part, e.g. 5 part 2"),
     "sulami_women": ("al-Sulami's Dhikr al-Niswa", "sulami_women_read", ("sulami", "dhikr al-niswa", "sulami women"), _nums("person", "part", defaults={"part": 1}, as_str=("person",)), "entry and part, e.g. 1 part 1"),
     "safwa_women": ("Sifat al-Safwa women", "safwa_women_read", ("safwa", "sifat al-safwa", "ibn al-jawzi", "safwa women"), _nums("person", "part", defaults={"part": 1}, as_str=("person",)), "entry and part, e.g. 1 part 1"),
+    "risala": ("the Risala of Ibn Abi Zayd (Maliki fiqh)", "risala_read", ("risala", "ibn abi zayd", "maliki fiqh", "maliki risala"), _doc_part, "section and part, e.g. 26.3 part 2"),
     "zines": ("hacker zines", "zine_read", ("zine", "zines", "phrack", "pocorgtfo", "tmpout"), _zine, "a zine id, e.g. phrack-69-07-003"),
 }
 
