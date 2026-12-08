@@ -2,29 +2,40 @@
 
 Official, redacted public releases only (US DOJ Epstein Library Data Sets 1-12, the DOJ records released by the House
 Oversight Committee in Sep 2025, House Oversight estate records, unsealed Giuffre v. Maxwell filings), held in the
-Hugging Face dataset mohammedtj/epstein-files and queried live with DuckDB exactly like the book tools (hf_data: remote
-parquet pinned to a revision, 64 MB cap, 7 s query timeout, nothing kept on the bridge or in RAM). Every remote column
-chunk is a separate HTTP round trip (1-3 s from the bridge), so the layout keeps a call to a few of them:
-  data/postings.parquet  flat word index, one row per (word, document): term, ns (= n * 65536 + s, s being the
-                      precomputed uint16 bm25 score of the word in the document); row groups sorted by term with min/max
-                      statistics, so a lookup reads one or two small row groups and no counting is needed
-  data/cards.parquet  one packed string per document, row index = n (read with file_row_number, so only that row
-                      group's single column is fetched): doc_id, source, doc_type, doc_date, parts, start, title, opening
-  data/keys.parquet   doc_key (upper-case id, sorted, min/max statistics) + packed rec: n, start, parts, doc_id, source
-  data/train.parquet  the text in ~700-char parts, in (n, part) order, 8192-row groups; a document's first part is row
-                      `start`, so a part is read by file_row_number
-  data/docs.parquet   one row per document (n, doc_id, doc_key, source, doc_type, doc_date, chars, parts, tokens);
-                      not read by the tool, kept for anyone using the dataset
+Hugging Face dataset mohammedtj/epstein-files and read live from the pinned dataset revision; nothing is kept on the bridge
+except a 0.7 MB layout table. From the bridge every HTTP read costs about 1 s, so a lookup is built from a few small,
+parallel range reads of known byte ranges (no scan, no query planner):
+  data/layout.bin     counts, bm25 constants and the byte offset of every bucket of the three files below
+  data/postings.bin   word index: bucket = crc32(word) % 65536, one zlib block per bucket (~8 KB). A word's entry holds its
+                      document frequency and its postings: n (document number, delta coded) and s (bm25 score of the word in
+                      that document, precomputed). A word in at most 131,072 documents keeps every posting (exact AND);
+                      the 177 commoner words keep only their 4,000 best-scoring ones (they only rank, never filter)
+  data/cards.bin      zlib shards of 1,024 document cards (doc_id, source, type, date, parts, start, title, opening) by n
+  data/keys.bin       zlib buckets of cards by crc32(UPPER doc_id): an id lookup is one read and gives the whole card
+  data/text.bin       the text in ~700-character parts, in (n, part) order, as zlib blocks of 32 parts; a document's first
+                      part is row `start`, so a part is one block read (the same rows are data/train.parquet)
+  data/docs.parquet   one row per document (not read by the tool, kept for anyone using the dataset)
+A search is one round of parallel posting reads, then one round of parallel card reads; a read is one key read, then one
+text read. Slow or unreachable answers are spoken errors, never a fallback.
 Being named in these files does not imply wrongdoing."""
 from __future__ import annotations
 
+import array
+import heapq
+import json
 import os
 import re
+import socket
+import struct
+import sys
 import threading
 import time
 import urllib.error
+import urllib.request
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from itertools import accumulate
 
-import duckdb
 import hf_data
 
 from app import mcp
@@ -33,27 +44,30 @@ from mcp_tool_log import get_logger, logged, note
 log = get_logger("EPSTEIN")
 
 REPO = os.environ.get("EPSTEIN_HF_REPO", "mohammedtj/epstein-files")
-LOCAL_DIR = os.environ.get("EPSTEIN_LOCAL_DIR", "")  # tests only: a staged copy of data/*.parquet
+LOCAL_DIR = os.environ.get("EPSTEIN_LOCAL_DIR", "")  # tests only: a staged copy of data/*
 MAX_LIMIT = 5
-TOP_POOL = 60  # best-ranked candidates considered for a quoted phrase
-MAX_PHRASE_DOCS = 6  # of them, how many documents' text is read and checked
+PHRASE_DOCS = 6  # of the best-ranked documents, how many have their text read and checked for a quoted phrase
 PHRASE_MAX_PARTS = 20  # only the first 20 parts (about 14,000 chars) of each are checked
-CALL_BUDGET_S = 7.6  # the pipe gives a tool 8 s: later queries get only what is left, and fail loudly when nothing is
+CALL_BUDGET_S = 7.6  # the pipe gives a tool 8 s: later reads get only what is left, and fail loudly when nothing is
+REQ_TIMEOUT_S = 4.0  # one range read
 REPLY_MAX = 980  # mcp_pipe splits replies over 1000 chars into more_text pages; stay under it
+STOPWORD_FRAC = 0.64  # a word in at least this share of all documents (to, the, and, of) carries no search by itself
 NOTE = "Being named in these files does not imply wrongdoing."
-US = "\x1f"
+US, RS, GS = "\x1f", "\x1e", "\x1d"
+SLOW = ("The Epstein files dataset on Hugging Face was too slow to finish this lookup in time. Try again "
+        "(the second try is usually quicker).")
+UNREACHABLE = "I can't reach the Epstein files dataset on Hugging Face right now. Try again in a minute."
 
 _rev: str | None = None
 _rev_lock = threading.Lock()
-_call = threading.local()
-_PHRASE = re.compile(r'"([^"]*)"|“([^”]*)”|(\S+)')
+_PHRASE = re.compile(r'"([^"]*)"|\u201c([^\u201d]*)\u201d|(\S+)')
 _TOK = re.compile(r"[^\W_]+")
+if sys.byteorder != "little":  # the binary files hold little-endian arrays
+    raise RuntimeError("epstein_server needs a little-endian machine")
 
 
-# ---------------------------------------------------------------- remote dataset (book-tools hf_data path)
-def _path(name: str) -> str:
-    if LOCAL_DIR:
-        return "'" + LOCAL_DIR.rstrip("/") + f"/{name}.parquet'"
+# ---------------------------------------------------------------- remote dataset: pinned revision, range reads
+def _revision() -> str:
     global _rev
     with _rev_lock:
         if _rev is None:
@@ -61,39 +75,185 @@ def _path(name: str) -> str:
                 _rev = hf_data.hf_revision(REPO)
             except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
                 log.error(f"{REPO}: revision lookup failed: {type(e).__name__}: {str(e)[:200]}")
-                raise RuntimeError("I can't reach the Epstein files dataset on Hugging Face right now. Try again in a minute.") from e
-        rev = _rev
-    return f"'hf://datasets/{REPO}@{rev}/data/{name}.parquet'"
+                raise RuntimeError(UNREACHABLE) from e
+        return _rev
 
 
-def _src(name: str, rownum: bool = False) -> str:
-    return f"read_parquet({_path(name)}{', file_row_number=true' if rownum else ''})"
+def _deadline() -> float:
+    return time.monotonic() + CALL_BUDGET_S
 
 
-def _start_call() -> None:
-    _call.t0 = time.monotonic()
+def _left(dl: float) -> float:
+    left = dl - time.monotonic()
+    if left < 0.4:
+        raise TimeoutError(SLOW)
+    return left
 
 
-def _hq(sql: str, params=()) -> list:
-    t0 = getattr(_call, "t0", None)
-    left = hf_data.QUERY_TIMEOUT_S if t0 is None else min(hf_data.QUERY_TIMEOUT_S, CALL_BUDGET_S - (time.monotonic() - t0))
-    if left < 0.5:
-        raise TimeoutError("The Epstein files dataset on Hugging Face was too slow to finish this lookup in time. Try again "
-                           "(the second try is usually quicker).")
-    cur = hf_data._database().cursor()
-    timer = threading.Timer(left, cur.interrupt)
-    try:
-        timer.start()
-        return cur.execute(sql, list(params)).fetchall()
-    except duckdb.InterruptException:
-        raise TimeoutError("The Epstein files dataset on Hugging Face was too slow to finish this lookup in time. Try again "
-                           "(the second try is usually quicker).") from None
-    except (duckdb.IOException, duckdb.HTTPException) as e:
-        log.error(f"{REPO}: {type(e).__name__}: {str(e)[:200]}")
-        raise RuntimeError("I can't reach the Epstein files dataset on Hugging Face right now. Try again in a minute.") from e
-    finally:
-        timer.cancel()
-        cur.close()
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):  # the 302 to the CDN is read by hand, so its signed URL can be reused
+        return None
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
+_direct: dict[tuple[str, str], tuple[str, float]] = {}  # (repo, file) -> (signed CDN url, time)
+DIRECT_TTL_S = 900
+
+
+def _range_once(name: str, a: int, b: int, timeout: float) -> bytes:
+    """Bytes a..b (inclusive) of data/<name> at the pinned revision."""
+    hit = _direct.get((REPO, name))
+    use_direct = hit is not None and time.monotonic() - hit[1] < DIRECT_TTL_S
+    url = hit[0] if use_direct else f"https://huggingface.co/datasets/{REPO}/resolve/{_revision()}/data/{name}"
+    for _ in range(3):
+        req = urllib.request.Request(url, headers={"Range": f"bytes={a}-{b}"})
+        try:
+            with _opener.open(req, timeout=timeout) as r:
+                if r.status != 206 and not (r.status == 200 and a == 0):
+                    raise RuntimeError(f"{name}: the server ignored the byte range (status {r.status})")
+                data = r.read(b - a + 2)
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
+                url = urllib.request.urljoin(url, e.headers["Location"])
+                _direct[(REPO, name)] = (url, time.monotonic())
+                use_direct = True
+                continue
+            if use_direct and e.code in (400, 401, 403, 404, 410):  # signed link expired: ask the hub again
+                _direct.pop((REPO, name), None)
+                url, use_direct = f"https://huggingface.co/datasets/{REPO}/resolve/{_revision()}/data/{name}", False
+                continue
+            if e.code == 404:
+                raise RuntimeError(f"The Epstein files dataset has no data/{name} at revision {_revision()[:8]}.") from e
+            raise
+        return data
+    raise RuntimeError(f"{name}: too many redirects")
+
+
+def _range(name: str, a: int, b: int, dl: float, exact: bool = True) -> bytes:
+    """Bytes a..b of a dataset file: a local copy in tests, else range reads (one retry if time allows)."""
+    if LOCAL_DIR:
+        with open(os.path.join(LOCAL_DIR, name), "rb") as f:
+            f.seek(a)
+            data = f.read(b - a + 1)
+    else:
+        for attempt in (1, 2):
+            left = _left(dl)
+            try:
+                data = _range_once(name, a, b, min(REQ_TIMEOUT_S, left))
+                break
+            except (socket.timeout, TimeoutError):
+                if attempt == 2 or dl - time.monotonic() < 1.5:
+                    raise TimeoutError(SLOW) from None
+            except (urllib.error.URLError, ConnectionError, OSError) as e:
+                if attempt == 2 or dl - time.monotonic() < 1.5:
+                    log.error(f"{REPO}: {name} {a}-{b}: {type(e).__name__}: {str(e)[:200]}")
+                    raise RuntimeError(UNREACHABLE) from e
+    if exact and len(data) != b - a + 1:
+        raise RuntimeError(f"{name}: expected {b - a + 1} bytes at {a}, got {len(data)}")
+    return data
+
+
+_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="epstein")
+
+
+def _parallel(fn, items: list):
+    """[fn(item) ...] with the items running at the same time; the first error is raised."""
+    futs = [_pool.submit(fn, x) for x in items]
+    return [f.result() for f in futs]
+
+
+# ---------------------------------------------------------------- layout and the three binary files
+_layout: dict | None = None
+_layout_repo = ""
+_layout_lock = threading.Lock()
+
+
+def _lay(dl: float) -> dict:
+    global _layout, _layout_repo
+    with _layout_lock:
+        if _layout is None or _layout_repo != REPO:
+            raw = _range("layout.bin", 0, 4_000_000, dl, exact=False)
+            if raw[:4] != b"EPL7":
+                raise RuntimeError("The Epstein files dataset layout.bin is not the expected version.")
+            (jl,) = struct.unpack("<I", raw[4:8])
+            meta = json.loads(raw[8:8 + jl])
+            pos = 8 + jl
+            for key, count in (("post_offs", meta["post_buckets"] + 1), ("key_offs", meta["key_buckets"] + 1),
+                               ("card_offs", meta["card_shards"] + 1), ("text_offs", meta["text_blocks"] + 1)):
+                arr = array.array("Q")
+                arr.frombytes(raw[pos:pos + 8 * count])
+                if len(arr) != count:
+                    raise RuntimeError("The Epstein files dataset layout.bin is cut short.")
+                meta[key] = arr
+                pos += 8 * count
+            _layout, _layout_repo = meta, REPO
+        return _layout
+
+
+def _block(name: str, offs, i: int, dl: float) -> bytes:
+    data = zlib.decompress(_range(name, offs[i], offs[i + 1] - 1, dl))
+    return data
+
+
+def _posting(word: str, dl: float):
+    """(df, cnt, ns, ss) of a word, or None when it is not in the index. ns = ascending document numbers, ss = bm25 scores."""
+    lay = _lay(dl)
+    raw = _block("postings.bin", lay["post_offs"], zlib.crc32(word.encode()) % lay["post_buckets"], dl)
+    (nent,) = struct.unpack_from("<I", raw, 0)
+    pos, want, ents = 4, word.encode(), []
+    for _ in range(nent):
+        tl = raw[pos]
+        term = raw[pos + 1:pos + 1 + tl]
+        df, cnt = struct.unpack_from("<II", raw, pos + 1 + tl)
+        pos += 1 + tl + 8
+        ents.append((term, df, cnt))
+    off = pos
+    for term, df, cnt in ents:
+        if term == want:
+            d = array.array("I")
+            d.frombytes(raw[off:off + 4 * cnt])
+            s = array.array("H")
+            s.frombytes(raw[off + 4 * cnt:off + 6 * cnt])
+            return df, cnt, list(accumulate(d)), s
+        off += 6 * cnt
+    return None
+
+
+def _card_fields(card: str, n: int) -> dict:
+    f = card.split(US)
+    return {"n": n, "doc_id": f[0], "source": f[1], "doc_type": f[2], "date": f[3], "parts": int(f[4]), "start": int(f[5]),
+            "title": f[6], "opening": f[7]}
+
+
+def _cards(ns: list[int], dl: float) -> dict[int, dict]:
+    """n -> card: one 1,024-card shard read per distinct shard, all at the same time."""
+    if not ns:
+        return {}
+    lay = _lay(dl)
+    size = lay["card_shard"]
+    shards = sorted({n // size for n in ns})
+    blocks = dict(zip(shards, _parallel(lambda i: _block("cards.bin", lay["card_offs"], i, dl), shards)))
+    out = {}
+    for n in ns:
+        out[n] = _card_fields(blocks[n // size].decode().split(RS)[n % size], n)
+    return out
+
+
+def _lookup(doc_id: str, dl: float) -> dict:
+    """The card (with n) of a document id, one key bucket read."""
+    did = re.sub(r"\s+", "", doc_id or "")
+    if not did:
+        raise ValueError("Tell me which document to read (an id from epstein_search, e.g. EFTA00001234).")
+    key = did.upper()
+    lay = _lay(dl)
+    text = _block("keys.bin", lay["key_offs"], zlib.crc32(key.encode()) % lay["key_buckets"], dl).decode()
+    pre = key + GS
+    for rec in text.split(RS):
+        if rec.startswith(pre):
+            n, card = rec[len(pre):].split(US, 1)
+            return _card_fields(card, int(n))
+    raise ValueError(f"There is no document {did} in the official Epstein releases I hold. Use an id from epstein_search "
+                     "(documents the DOJ withdrew or re-redacted are left out).")
 
 
 # ---------------------------------------------------------------- helpers
@@ -156,97 +316,84 @@ def _fit(lines: list[str], droppable: tuple[str, ...]) -> str:
     return out
 
 
-
-_spans: list[tuple[str, str]] | None = None
-
-
-def _rowgroup_spans() -> list[tuple[str, str]]:
-    """(first term, last term) of every row group of the postings file, read once from its footer. The file is sorted by
-    term, so a word's row groups are those whose span holds it: that is how common a word is, with no counting query."""
-    global _spans
-    if _spans is None:
-        rows = _hq(f"SELECT row_group_id, stats_min_value, stats_max_value FROM parquet_metadata({_path('postings')}) "
-                   f"WHERE path_in_schema = 'term' ORDER BY row_group_id")
-        if not rows or any(a is None or b is None for _, a, b in rows):
-            raise RuntimeError("The Epstein files dataset's word index has no row group statistics.")
-        _spans = [(a, b) for _, a, b in rows]
-    return _spans
-
-
-DRIVER_MAX_GROUPS = 2  # the rarest of several words may span at most this many row groups (about 520,000 documents)
-SINGLE_MAX_GROUPS = 3  # a single-word search streams its row groups: at most this many fit the 8 s budget
-
-
-def _ranked(words: list[str], k: int):
-    """(ns, total, used): the best k documents (best bm25 first) containing every word of `used`, and how many contain
-    them all. Streaming SQL over the flat postings (term, ns = n * 65536 + s: the bm25 score of the word in the document, precomputed),
-    so only two small columns are read and nothing is held beyond the few rows of the answer: one word is one streaming
-    aggregate; several words are driven by the rarest word, a semi-join on the others (never a group-by over a very
-    common word). If even the rarest word is in more than DRIVER_MAX_GROUPS (one word: SINGLE_MAX_GROUPS) row groups, the search is refused with a spoken
-    error asking for a rarer word (scanning it would not fit the 8 s budget). A word missing from the index gives no documents."""
-    spans = _rowgroup_spans()
-    groups = {w: sum(1 for a, b in spans if a <= w <= b) for w in words}
-    if any(g == 0 for g in groups.values()):
-        return [], 0, words
-    order = sorted(words, key=lambda w: (groups[w], w))
-    if groups[order[0]] > (DRIVER_MAX_GROUPS if len(order) > 1 else SINGLE_MAX_GROUPS):
-        raise ValueError(f'{"Even the rarest word you gave" if len(order) > 1 else "That word"}, "{order[0]}", is too common in the '
-                         f'Epstein files to search on. Add a rarer word, such as a name or a place.')
-    src = _src("postings")
-    if len(order) == 1:
-        rows = _hq(f"""SELECT count(*), max_by(n, CAST(s AS BIGINT) * 4194304 - n, {int(k)}) FROM
-                       (SELECT ns >> 16 AS n, ns & 65535 AS s FROM {src} WHERE term = ?)""", order)
-        total, top = rows[0]
-        return list(top or []), total, order
-    ctes, params = [], []
-    for i, w in enumerate(order):
-        semi = "" if i == 0 else " AND n IN (SELECT n FROM t0)"
-        ctes.append(f"t{i} AS (SELECT ns >> 16 AS n, ns & 65535 AS s FROM {src} WHERE term = ?{semi})")
-        params.append(w)
-    frm = "t0" + "".join(f" JOIN t{i} USING (n)" for i in range(1, len(order)))
-    expr = " + ".join(f"CAST(t{i}.s AS BIGINT)" for i in range(len(order)))
-    rows = _hq(f"WITH {', '.join(ctes)} SELECT n, count(*) OVER () FROM (SELECT n, {expr} AS score FROM {frm}) "
-               f"ORDER BY score DESC, n LIMIT {int(k)}", params)
-    return [r[0] for r in rows], (rows[0][1] if rows else 0), order
+# ---------------------------------------------------------------- ranking
+def _rank(words: list[str], k: int, dl: float):
+    """(top, total, hard, soft, left_out): the best k document numbers and how many documents contain every hard word.
+    Words in at most 131,072 documents are hard (their whole posting list is read, so the AND is exact); the commoner
+    ones are soft: only their 4,000 best-scoring postings exist, so they rank the hard words' documents and never filter
+    them. If every word is soft, the documents in all the soft lists are ranked (total is then None: not a count). A word
+    missing from the index gives no documents."""
+    lay = _lay(dl)
+    got = _parallel(lambda w: _posting(w, dl), words)
+    info = dict(zip(words, got))
+    if any(v is None for v in info.values()):
+        return [], 0, words, [], []
+    stops = [w for w in words if info[w][0] >= STOPWORD_FRAC * lay["n_docs"]]
+    if len(stops) == len(words):
+        raise ValueError(f"{'That is' if len(words) == 1 else 'Those are'} too common in the Epstein files to search on "
+                         f"({', '.join(words)}). Add a name, a place or a date.")
+    words = [w for w in words if w not in stops]  # to, the, and, of... carry no search: left out when other words remain
+    hard = sorted((w for w in words if info[w][0] == info[w][1]), key=lambda w: (info[w][0], w))
+    soft = [w for w in words if w not in hard]
+    if hard:
+        _, _, ns, ss = info[hard[0]]
+        cand = dict(zip(ns, ss))
+        for w in hard[1:]:
+            _, _, ns, ss = info[w]
+            other = dict(zip(ns, ss))
+            cand = {n: sc + other[n] for n, sc in cand.items() if n in other}
+            if not cand:
+                break
+        total = len(cand)
+        for w in soft:  # a soft word only adds its score where the document is among its best postings
+            _, _, ns, ss = info[w]
+            other = dict(zip(ns, ss))
+            cand = {n: sc + other.get(n, 0) for n, sc in cand.items()}
+        top = heapq.nlargest(k, cand.items(), key=lambda kv: (kv[1], -kv[0]))
+        return [n for n, _ in top], total, hard, soft, stops
+    # all soft
+    _, _, ns, ss = info[soft[0]]
+    cand = dict(zip(ns, ss))
+    for w in soft[1:]:
+        _, _, ns, ss = info[w]
+        other = dict(zip(ns, ss))
+        cand = {n: sc + other[n] for n, sc in cand.items() if n in other}
+    if not cand:
+        raise ValueError(f"No document among the best matches for {', '.join(soft)} holds all of them, and they are very "
+                         "common. Add a name, a place or a date.")
+    top = heapq.nlargest(k, cand.items(), key=lambda kv: (kv[1], -kv[0]))
+    return [n for n, _ in top], (info[soft[0]][0] if len(soft) == 1 else None), hard, soft, stops
 
 
-def _cards(ns: list[int]) -> dict[int, dict]:
-    """n -> card, one query: the card row of document n is row n of cards.parquet, so only the row groups holding
-    these rows are read, and each holds one column."""
-    if not ns:
-        return {}
-    inl = ",".join(str(int(n)) for n in sorted(set(ns)))
-    out = {}
-    for rn, card in _hq(f"SELECT file_row_number, card FROM {_src('cards', True)} WHERE file_row_number IN ({inl})"):
-        f = card.split(US)
-        out[rn] = {"doc_id": f[0], "source": f[1], "doc_type": f[2], "date": f[3], "parts": int(f[4]), "start": int(f[5]),
-                   "title": f[6], "opening": f[7]}
+def _rows(a: int, b: int, dl: float) -> list[tuple[int, int, str]]:
+    """(n, part, text) of text rows a..b: one read per 32-row block, all at the same time."""
+    lay = _lay(dl)
+    size = lay["text_block_rows"]
+    blocks = list(range(a // size, b // size + 1))
+    out = []
+    for i, raw in zip(blocks, _parallel(lambda i: _block("text.bin", lay["text_offs"], i, dl), blocks)):
+        pos, r = 0, i * size
+        while pos < len(raw):
+            n, part, ln = struct.unpack_from("<III", raw, pos)
+            if a <= r <= b:
+                out.append((n, part, raw[pos + 12:pos + 12 + ln].decode()))
+            pos += 12 + ln
+            r += 1
     return out
 
 
-def _texts(cards: dict[int, dict], ns: list[int], max_part: int) -> dict[int, str]:
-    """n -> first max_part parts joined, one query: a document's parts are consecutive train rows from `start`."""
-    ranges = [(n, cards[n]["start"], cards[n]["start"] + min(cards[n]["parts"], max_part) - 1) for n in ns if cards[n]["parts"]]
-    if not ranges:
-        return {}
-    cond = " OR ".join(f"file_row_number BETWEEN {a} AND {b}" for _, a, b in ranges)
-    rows = _hq(f"SELECT file_row_number, text FROM {_src('train', True)} WHERE {cond} ORDER BY file_row_number")
-    out: dict[int, list[str]] = {}
-    for rn, text in rows:
-        for n, a, b in ranges:
-            if a <= rn <= b:
-                out.setdefault(n, []).append(text)
-                break
-    return {n: " ".join(v) for n, v in out.items()}
+def _text(card: dict, max_part: int, dl: float) -> str:
+    a = card["start"]
+    return " ".join(t for _, _, t in _rows(a, a + min(card["parts"], max_part) - 1, dl))
 
 
 def _has_phrase(text: str, phrase: list[str]) -> bool:
     return " " + " ".join(phrase) + " " in " " + " ".join(_tokens(text)) + " "
 
 
-def _search_index(terms: list[tuple[str, bool]], limit: int):
-    """(total, exact, rows, with_all_words, used): rows = (card, text-for-snippet); for a quoted phrase, total counts the
-    checked documents that contain it, out of with_all_words containing all its words; used = the words searched on."""
+def _search_index(terms: list[tuple[str, bool]], limit: int, dl: float):
+    """(total, exact, rows, with_all, hard, soft): rows = (card, text-for-snippet); for a quoted phrase, total counts the
+    checked documents that contain it, out of with_all containing all its words."""
     words, phrases = [], []
     for t, quoted in terms:
         ws = _tokens(t)
@@ -256,20 +403,16 @@ def _search_index(terms: list[tuple[str, bool]], limit: int):
     words = sorted(set(words))
     if not words:
         raise ValueError("Tell me what to search for in the Epstein files (words of two or more letters).")
-    order, total_all, used = _ranked(words, TOP_POOL if phrases else limit)
-    if not order:
-        return 0, True, [], 0, used
+    top, total_all, hard, soft, stops = _rank(words, PHRASE_DOCS if phrases else limit, dl)
+    if not top:
+        return 0, True, [], 0, hard, soft, stops
+    cards = _cards(top, dl)
     if not phrases:
-        cards = _cards(order)
-        return total_all, True, [(cards[n], "") for n in order if n in cards], total_all, used
-    # consecutive words of a quoted phrase must all be present (the word index); then the text of the best-ranked
-    # candidates (first PHRASE_MAX_PARTS parts of each) is checked for the words in order.
-    check = order[:MAX_PHRASE_DOCS]
-    cards = _cards(check)
-    texts = _texts(cards, check, PHRASE_MAX_PARTS)
-    exact = len(check) == total_all and all(cards[n]["parts"] <= PHRASE_MAX_PARTS for n in check)
-    hits = [n for n in check if n in texts and all(_has_phrase(texts[n], ph) for ph in phrases)]
-    return len(hits), exact, [(cards[n], texts[n]) for n in hits[:limit]], total_all, used
+        return total_all, True, [(cards[n], "") for n in top], total_all, hard, soft, stops
+    texts = dict(zip(top, _parallel(lambda n: _text(cards[n], PHRASE_MAX_PARTS, dl), top)))
+    exact = total_all is not None and len(top) == total_all and all(cards[n]["parts"] <= PHRASE_MAX_PARTS for n in top)
+    hits = [n for n in top if all(_has_phrase(texts[n], ph) for ph in phrases)]
+    return len(hits), exact, [(cards[n], texts[n]) for n in hits[:limit]], total_all, hard, soft, stops
 
 
 def _search(query: str, limit: int) -> str:
@@ -284,18 +427,31 @@ def _search(query: str, limit: int) -> str:
     terms = _terms(q)
     if not terms:
         raise ValueError("Tell me what to search for in the Epstein files.")
-    _start_call()
-    total, exact, rows, with_all, used = _search_index(terms, limit)
+    dl = _deadline()
+    total, exact, rows, with_all, hard, soft, stops = _search_index(terms, limit, dl)
     shown = q.strip('"\u201c\u201d').strip() or q
+    phrased = any(quoted and len(_tokens(t)) > 1 for t, quoted in terms)
     if not rows:
         more = "" if exact else (f" among the best-ranked documents I checked ({with_all} contain all its words, so the "
-                                 "phrase may still be in others)")
+                                 "phrase may still be in others)" if with_all else " among the best-ranked documents I checked")
         return f'No document in the official Epstein releases matches "{shown}"{more}. {NOTE}'
     plural = "s" if total != 1 else ""
-    cnt = f"{total} document{plural} match" if exact else f"at least {total} document{plural} match"
-    head = (f'Epstein files (official releases): {cnt} "{shown}"'
-            + ("" if exact else f" ({with_all} contain all its words; I checked the best-ranked)"))
-    lines = [head + (f", best {len(rows)}:" if total > len(rows) else ":")]
+    if phrased:
+        cnt = f"{total} document{plural} match" if exact else f"at least {total} document{plural} match"
+        checked = (f" ({with_all} contain all its words; I checked the best-ranked)" if with_all is not None
+                   else " (I checked the best-ranked)")
+        head = f'Epstein files (official releases): {cnt} "{shown}"{"" if exact else checked}'
+    elif total is None:
+        head = (f'Epstein files (official releases): best matches for "{shown}" - these words are all very common, so this is '
+                "the best-ranked, not a count")
+    elif soft and hard:
+        head = (f'Epstein files (official releases): {total} document{plural} contain {", ".join(repr(w) for w in hard)}; '
+                f'{", ".join(soft)} {"is" if len(soft) == 1 else "are"} very common, so only ranks them')
+    else:
+        head = f'Epstein files (official releases): {total} document{plural} match "{shown}"'
+    if stops:
+        head += f" (ignoring {', '.join(stops)})"
+    lines = [head + (f", best {len(rows)}:" if (total is None or total > len(rows)) else ":")]
     words = [t for t, _ in terms]
     for i, (c, text) in enumerate(rows, 1):
         note(c["doc_id"])
@@ -307,27 +463,15 @@ def _search(query: str, limit: int) -> str:
     return _fit(lines, ())
 
 
-def _lookup(doc_id: str):
-    did = re.sub(r"\s+", "", doc_id or "")
-    if not did:
-        raise ValueError("Tell me which document to read (an id from epstein_search, e.g. EFTA00001234).")
-    rows = _hq(f"SELECT rec FROM {_src('keys')} WHERE doc_key = ?", [did.upper()])
-    if not rows:
-        raise ValueError(f"There is no document {did} in the official Epstein releases I hold. Use an id from epstein_search "
-                         "(documents the DOJ withdrew or re-redacted are left out).")
-    n, start, parts, doc, source = rows[0][0].split(US)
-    return int(n), int(start), int(parts), doc, source
-
-
 def _read(doc_id: str, part: int) -> str:
     p = int(part)
     if p < 0:
         raise ValueError("part must be 0 (overview) or 1 or more")
-    _start_call()
-    n, start, nparts, doc, source = _lookup(doc_id)
+    dl = _deadline()
+    c = _lookup(doc_id, dl)
+    doc, nparts, source = c["doc_id"], c["parts"], c["source"]
     note(doc)
     if p == 0:
-        c = _cards([n])[n]
         facts = [x for x in (source, c["doc_type"], f"dated {c['date']}" if c["date"] else None) if x]
         lines = [f"Epstein files document: {_snip(c['title'], 100) or doc} ({doc}). " + ", ".join(facts) + "."]
         if nparts:
@@ -341,15 +485,15 @@ def _read(doc_id: str, part: int) -> str:
         raise RuntimeError(f"Document {doc} has no extracted text (it may be an image-only scan or a fully redacted page).")
     if p > nparts:
         raise ValueError(f"part {p} out of range: this document has parts 1 to {nparts}")
-    got = _hq(f"SELECT n, part, text FROM {_src('train', True)} WHERE file_row_number = ?", [start + p - 1])
-    if not got or got[0][0] != n or got[0][1] != p:
-        raise RuntimeError(f"Part {p} of {doc} is missing or misplaced in the dataset (row {start + p - 1}).")
+    row = c["start"] + p - 1
+    got = _rows(row, row, dl)
+    if not got or got[0][0] != c["n"] or got[0][1] != p:
+        raise RuntimeError(f"Part {p} of {doc} is missing or misplaced in the dataset (row {row}).")
     body = re.sub(r"[ \t]*\n[ \t]*", "\n", got[0][2]).strip()
     left = nparts - p
     nxt = (f"{left} part{'s' if left != 1 else ''} left: epstein_read(doc_id='{doc}', part={p + 1})" if left
            else "end of document")
     return f"{doc} ({source}). Part {p} of {nparts}:\n{body}\nNext: {nxt}"
-
 
 @mcp.tool(name="epstein_search", description=(
     "Search the official, redacted Epstein files (US DOJ releases, House Oversight records, unsealed Giuffre v. Maxwell "
@@ -370,13 +514,13 @@ def epstein_read(doc_id: str, part: int = 0) -> str:
 
 
 def _warm() -> None:
-    """Right after start-up, read the revision and the footers (and the row group statistics) into DuckDB's caches, so the
-    first real search does not pay for them (about 5 s from the bridge). Only a head start: a failure here is logged, and a
-    real call that needs the dataset still fails loudly on its own."""
+    """Right after start-up, read the revision, the layout table and one byte of each file (so its signed CDN link is known), so
+    the first real search pays for none of them. Only a head start: a failure is logged, and a real
+    call that needs the dataset still fails loudly on its own."""
     try:
-        _rowgroup_spans()
-        for name in ("cards", "keys", "train"):
-            _hq(f"SELECT 1 FROM {_src(name)} LIMIT 0")
+        dl = time.monotonic() + 30
+        _lay(dl)
+        _parallel(lambda nm: _range(nm, 0, 0, dl), ["postings.bin", "cards.bin", "keys.bin", "text.bin"])
     except Exception as e:  # noqa: BLE001 - warm-up only
         log.warning(f"warm-up skipped: {type(e).__name__}: {str(e)[:160]}")
 
