@@ -613,37 +613,53 @@ check("youtube_video: during the caption cooldown nothing is sent and the spoken
       err is not None and "blocking caption requests" in err and "30 minutes" in err and dt < 0.3, f"{dt:.2f}s: {err}")
 srv.shutdown(); srv.server_close()
 
-# Snowden documents: on-disk SQLite index built into the image (Snowchive metadata + extracted text)
+# Snowden documents: Hugging Face dataset mohammedtj/snowden-archive, queried live like the book tools
+import re as _re
 import snowden_server as SD
 check("snowden tools registered", hasattr(SD, "snowden_search") and hasattr(SD, "snowden_read"))
+# one typical lookup, search through to read: "xkeyscore" -> take the code of the first hit -> overview -> part 1 -> part 2
 _, out, err = timed(lambda: SD._search("xkeyscore", 5))
-check("snowden_search finds XKEYSCORE documents with codes, labels and snippets, under the reply cap",
-      err is None and 'match "xkeyscore"' in out and out.count("\n") >= 6 and "snowden_read(doc_id=CODE" in out
-      and len(out) <= 980 and "(c2eec9)" in out, (err or out)[:200])
+hits = [l for l in (out or "").split("\n") if _re.match(r"\d\. ", l)]
+code = (_re.search(r"\(([0-9a-f]{6})\)", hits[0]) if hits else None)
+check("snowden_search: each hit has a short title, a 6-character code, kind/date/publisher and a snippet, under the reply cap",
+      err is None and 'match "xkeyscore"' in out and len(hits) == 5 and all(_re.match(r"\d\. .{3,63} \([0-9a-f]{6}\) \[.+\] - .{5,}", h) for h in hits)
+      and "snowden_read(doc_id=CODE" in out and len(out) <= 980 and any("(c2eec9)" in h for h in hits), (err or out)[:300])
+_, ov, e0 = timed(lambda: SD._read(code.group(1), 0)) if code else (0, None, "no code in the first hit")
+check("lookup: the code from the first search hit goes straight into snowden_read (overview: title, kind, publisher, part count)",
+      e0 is None and f"({code.group(1)})" in ov and "Full text: snowden_read(doc_id='" in ov and _re.search(r"\d+ parts?\.", ov) and len(ov) <= 980,
+      (e0 or ov or "")[:300])
+m = _re.search(r"(\d+) parts?\.", ov or "")
+np_ = int(m.group(1)) if m else -1
+_, p1, e1 = timed(lambda: SD._read(code.group(1), 1)) if code else (0, None, "no code")
+check("lookup: part 1 pages through the text and says how many parts are left and what to call next",
+      e1 is None and f"Part 1 of {np_}:" in (p1 or "") and _re.search(rf"Next: {np_ - 1} parts? left: snowden_read\(doc_id='{code.group(1)}', part=2\)", p1)
+      and len(p1 or "") <= 980, (e1 or p1 or "")[:300])
+_, p2, e2 = timed(lambda: SD._read("EFF_-_20130731-guard-xkeyscore_training_slides", 1))
+_, pl, el = timed(lambda: SD._read("c2eec9", 11))
+check("snowden_read: a Snowchive id works like the code; the last part says end of document",
+      e2 is None and "Part 1 of 11" in p2 and "What is XKEYSCORE?" in p2 and el is None and "Part 11 of 11" in pl and "Next: end of document" in pl,
+      (e2 or el or p2)[:300])
 _, out, err = timed(lambda: SD._search('"bulk collection"', 3))
-check("snowden_search treats a quoted phrase literally (no doubled quotes)",
-      err is None and 'match "bulk collection"' in out, (err or out)[:160])
-_, _, err = timed(lambda: SD._search("X-KEYSCORE", 2))
-check("snowden_search: punctuation like '-' is literal, not an FTS operator", err is None, str(err))
-_, out, err = timed(lambda: SD._read("c2eec9", 0))
-check("snowden_read part 0 gives an overview of the XKEYSCORE intro",
-      err is None and "XKEYSCORE intro (c2eec9)" in out and "Summary:" in out and "part=1" in out and len(out) <= 980,
-      (err or out)[:200])
-_, p1, e1 = timed(lambda: SD._read("EFF_-_20130731-guard-xkeyscore_training_slides", 1))
-_, p2, e2 = timed(lambda: SD._read("c2eec9", 2))
-check("snowden_read reads text in parts by code or Snowchive id",
-      e1 is None and "Part 1 of 11" in p1 and "What is XKEYSCORE?" in p1 and e2 is None and "Part 2 of 11" in p2
-      and len(p1) <= 980 and len(p2) <= 980, (e1 or e2 or p1)[:200])
+check("snowden_search: a quoted phrase matches consecutive words", err is None and 'match "bulk collection"' in out and "(8a93f5)" in out, (err or out)[:200])
+_, out, err = timed(lambda: SD._search("X-KEYSCORE", 2))
+check("snowden_search: punctuation like '-' is plain text and the codename glossary entry is shown",
+      err is None and "Glossary, XKEYSCORE" in out, (err or out)[:200])
+_, out, err = timed(lambda: SD._search("zzzzqqqq", 3))
+check("snowden_search: no match is a plain sentence, not an error", err is None and out.startswith('No Snowden document matches "zzzzqqqq"'), (err or out)[:200])
 _, _, err = timed(lambda: SD._read("c2eec9", 999))
 _, _, err2 = timed(lambda: SD._read("no-such-doc", 0))
-check("snowden_read rejects a bad part or unknown document loudly",
-      err is not None and "out of range" in err and err2 is not None and "snowden_search" in err2, f"{err} / {err2}")
-_sd_db = SD.DB
-SD.DB = f"{T}/missing-snowden.sqlite"
+_, _, err3 = timed(lambda: SD._search("   ", 3))
+_, _, err4 = timed(lambda: SD._search("prism", 99))
+check("snowden: a bad part, unknown document, empty query and bad limit are loud, clear errors",
+      err is not None and "out of range" in err and "1 to 11" in err and err2 is not None and "snowden_search" in err2
+      and err3 is not None and "what to search for" in err3 and err4 is not None and "between 1 and 5" in err4, f"{err} / {err2} / {err3} / {err4}")
+_sd_repo, _sd_rev = SD.REPO, SD._rev
+SD.REPO, SD._rev = "mohammedtj/no-such-snowden-dataset", None
 _, _, err = timed(lambda: SD._search("prism", 3))
-SD.DB = _sd_db
-check("snowden_search says loudly when the index is missing (no fallback)",
-      err is not None and "missing" in err, str(err))
+_, _, err2 = timed(lambda: SD._read("c2eec9", 1))
+SD.REPO, SD._rev = _sd_repo, _sd_rev
+check("snowden: dataset unreachable is a spoken error on search and read (no fallback)",
+      err is not None and "Hugging Face" in err and err2 is not None and "Hugging Face" in err2, f"{err} / {err2}")
 
 print(f"test_bridge: {len(FAILS)} failed" if FAILS else "test_bridge: all passed")
 os._exit(1 if FAILS else 0)  # don't wait for the stalled test servers' worker threads
