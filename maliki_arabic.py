@@ -99,7 +99,8 @@ def register(prefix: str, repo: str, label: str, desc: str, min_sections: int, b
         meta = {r: (n, bab, title, p, m, dl) for r, n, bab, title, p, m, dl in q_("SELECT r, n, bab, title, part, parts, dl FROM t")}
         titles = {r: ms.norm_ar(f"{v[1]} {v[2]}") for r, v in meta.items()}
         dl = deadline()
-        top, matched, _ = ms.rank(fb, "nt", groups, meta, lambda r: meta[r][5] or 1, titles, dl, int(limit), lambda r: meta[r][0])
+        top, matched, _ = ms.rank(fb, "nt", groups, meta, lambda r: meta[r][5] or 1, titles, dl, int(limit), lambda r: meta[r][0],
+                                babs={r: ms.norm_ar(v[1]) for r, v in meta.items()})
         if not top:
             return f"No passage in {label} matches {qs!r}. Try other words, {prefix}_contents(query=...), or {cross}."
         txt = fb.texts(top, dl)

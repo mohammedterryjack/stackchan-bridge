@@ -108,9 +108,9 @@ _EN_AR_RAW = {
     "tazir": "تعزير", "discretionary": "تعزير", "jihad": "جهاد", "war": "حرب", "prisoners": "اسير اسرى", "booty": "غنيمة", "spoils": "غنيمة", "jizya": "جزية",
     "dhimmi": "ذمي", "treaty": "عهد امان", "safe conduct": "امان",
     # courts
-    "judge": "قاضي", "qadi": "قاضي", "judgeship": "قضاء", "court": "قضاء", "judgement": "قضاء حكم", "judgment": "قضاء حكم", "ruling of judge": "حكم", "testimony": "شهادة",
+    "judge": "قاضي قاض قضاء اقضيه", "qadi": "قاضي قاض قضاء اقضيه", "judges": "قاضي قاض اقضيه", "judgeship": "قضاء اقضيه", "court": "قضاء اقضيه", "courts": "قضاء اقضيه", "judgement": "قضاء حكم", "judgment": "قضاء حكم", "ruling of judge": "حكم", "testimony": "شهادة",
     "witness": "شاهد شهادة", "witnesses": "شهود شهادة", "evidence": "بينة", "proof": "بينة", "claim": "دعوى", "claims": "دعوى", "plaintiff": "مدعي", "defendant": "مدعى عليه",
-    "oath of denial": "يمين", "lawsuit": "دعوى", "dispute": "خصومة", "litigation": "دعوى", "lawyer": "وكيل", "record": "كتابة", "writing": "كتابة", "contested": "تنازع",
+    "oath of denial": "يمين انكار", "denial": "انكار", "lawsuit": "دعوى", "dispute": "خصومة", "litigation": "دعوى", "lawyer": "وكيل", "record": "كتابة", "writing": "كتابة", "contested": "تنازع",
     # manners and general
     "manners": "ادب آداب", "etiquette": "ادب", "adab": "ادب", "greeting": "سلام", "greetings": "سلام", "salam": "سلام", "asking permission": "استئذان", "permission": "استئذان",
     "speech": "كلام", "supplication": "دعاء", "dua": "دعاء", "dhikr": "ذكر", "recitation": "قراءة", "quran": "قرآن", "dream": "رؤيا", "dreams": "رؤيا", "yawning": "تثاؤب",
@@ -267,7 +267,7 @@ def ar_groups(query: str) -> tuple[list[Group], list[str]]:
 
 # ---------------------------------------------------------------- ranking
 def rank(fb, field: str, groups: list[Group], meta: dict[int, tuple], dl_of, titles: dict[int, str], dl: float, limit: int,
-         section_of) -> tuple[list[int], list[int], dict]:
+         section_of, babs: dict[int, str] | None = None) -> tuple[list[int], list[int], dict]:
     """Rank the rows in meta (r -> tuple) for the groups. Returns (top rows, matched-group count per top row, texts-not-read).
     Best part per section (section_of(r)) only."""
     pats = [(i, p) for i, g in enumerate(groups) for p in g.patterns]
@@ -290,12 +290,15 @@ def rank(fb, field: str, groups: list[Group], meta: dict[int, tuple], dl_of, tit
     matched: dict[int, int] = {}
     for i, g in enumerate(groups):
         in_title = {r for r, t in titles.items() if g.text_rx.search(t)}
-        rows = set(hits[i]) | in_title
+        in_bab = {r for r, t in babs.items() if g.text_rx.search(t)} if babs else set()
+        rows = set(hits[i]) | in_title | in_bab
         idf = math.log(1 + (n - len(hits[i]) + 0.5) / (len(hits[i]) + 0.5))
         for r in rows:
             tf = hits[i].get(r, 0)
             s = idf * (tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * dl_of(r) / avg)) if tf else 0.0)
             if r in in_title:
+                s += idf * 1.5
+            if r in in_bab:
                 s += idf * 1.5
             score[r] = score.get(r, 0.0) + s
             matched[r] = matched.get(r, 0) + 1
