@@ -156,3 +156,6 @@ stackchan|risala_search|{"query":"الطلاق والعدة","limit":2}
 stackchan|khalil_contents|{"query":"zakat"}
 stackchan|khalil_read|{"doc_id":"45"}
 stackchan|khalil_search|{"query":"zakat on gold","limit":2}
+stackchan|fawakih_contents|{"query":"zakat"}
+stackchan|fawakih_read|{"doc_id":"10"}
+stackchan|fawakih_search|{"query":"wudu","limit":2}

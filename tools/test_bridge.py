@@ -843,9 +843,9 @@ check("zine_search: a two-word phrase answers with 3 checked hits in under 5 s",
 t_g, out, err = timed(lambda: GO.c.search_impl("good shepherd", None, 2))
 check("gospel_search: phrase verses first, with the match count", err is None and out.startswith("3 verses match") and "good shepherd" in out.lower(),
       (err or out)[:200] + f" {t_g:.1f}s")
-# Maliki fiqh: the Risala and Mukhtasar Khalil (mohammedtj/maliki-*)
-import risala_server as RI, khalil_server as KH
-RI._fb.ensure(); KH.book.fb.ensure()
+# Maliki fiqh books: the Risala (English + Arabic), Mukhtasar Khalil and al-Fawakih al-Dawani (mohammedtj/maliki-*, fast layout)
+import risala_server as RI, khalil_server as KH, fawakih_server as FW
+RI._fb.ensure(); KH.book.fb.ensure(); FW.book.fb.ensure()
 for _q, _want in (("zakat on gold", "(25.6)"), ("combining prayers when travelling", "Joining prayers (12.6)"), ("divorce waiting period", "(33.1)"),
                   ("inheritance shares of daughters", "Daughters (39.7)"), ("wudu", "(2.1)")):
     t_q, out, err = timed(lambda: RI._search_impl(_q, 3))
@@ -868,6 +868,10 @@ check("khalil_search maps English words to Arabic and answers in under 4.5 s", e
       (err or out)[:300] + f" {t_q:.1f}s")
 t_q, out, err = timed(lambda: KH.book.read("45"))
 check("khalil_read answers with the text, part count and next call in under 3 s", err is None and "Part 1/" in out and "Next: " in out and t_q < 3.0, (err or out)[:300] + f" {t_q:.1f}s")
+t_q, out, err = timed(lambda: FW.book.search("inheritance shares of daughters", 3))
+check("fawakih_search finds the inheritance chapter in under 4.5 s", err is None and "باب في الفرائض" in out and t_q < 4.5, (err or out)[:300] + f" {t_q:.1f}s")
+_, _, err = timed(lambda: FW.book.search("zzzz qqqq", 3))
+check("fawakih_search: words with no Arabic mapping are a spoken error", err is not None and "Arabic" in err, str(err)[:200])
 _nb = FB.FastBook("mohammedtj/no-such-book-dataset", "test book", {"t": "SELECT * FROM {src}"})
 FB.BOOKS.remove(_nb)
 _, _, err = timed(lambda: _nb.q("SELECT count(*) FROM t"))

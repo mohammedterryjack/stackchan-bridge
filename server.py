@@ -31,6 +31,7 @@ import naqshbandi_server  # noqa: F401
 import zakat_server  # noqa: F401
 import risala_server  # noqa: F401
 import khalil_server  # noqa: F401
+import fawakih_server  # noqa: F401
 import snowden_server  # noqa: F401
 import cia_files_server  # noqa: F401
 import epstein_server  # noqa: F401

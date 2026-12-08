@@ -95,6 +95,7 @@ BOOKS: dict[str, tuple] = {
     "safwa_women": ("Sifat al-Safwa women", "safwa_women_read", ("safwa", "sifat al-safwa", "ibn al-jawzi", "safwa women"), _nums("person", "part", defaults={"part": 1}, as_str=("person",)), "entry and part, e.g. 1 part 1"),
     "risala": ("the Risala of Ibn Abi Zayd (Maliki fiqh)", "risala_read", ("risala", "ibn abi zayd", "maliki fiqh", "maliki risala"), _doc_part, "section and part, e.g. 26.3 part 2"),
     "khalil": ("Mukhtasar Khalil", "khalil_read", ("khalil", "mukhtasar khalil", "mukhtasar"), _nums("doc_id", "part", defaults={"part": 1}, as_str=("doc_id",)), "section and part, e.g. 43 part 1"),
+    "fawakih": ("al-Fawakih al-Dawani (al-Nafrawi)", "fawakih_read", ("fawakih", "fawakih al-dawani", "nafrawi"), _nums("doc_id", "part", defaults={"part": 1}, as_str=("doc_id",)), "section and part, e.g. 43 part 1"),
     "zines": ("hacker zines", "zine_read", ("zine", "zines", "phrack", "pocorgtfo", "tmpout"), _zine, "a zine id, e.g. phrack-69-07-003"),
 }
 
