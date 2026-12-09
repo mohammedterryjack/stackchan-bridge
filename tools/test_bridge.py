@@ -876,6 +876,47 @@ t_q, out, err = timed(lambda: FW.book.search("judge", 1))
 check("fawakih_search 'judge' puts the chapter on judgements and testimony first", err is None and "الأقضية والشهادات" in out and t_q < 4.5, (err or out)[:300] + f" {t_q:.1f}s")
 _, _, err = timed(lambda: FW.book.search("zzzz qqqq", 3))
 check("fawakih_search: words with no Arabic mapping are a spoken error", err is not None and "Arabic" in err, str(err)[:200])
+# Islamic calendar: Umm al-Qura (hijridate) + special days named in al-Ghunya (mohammedtj/islamic-calendar-ghunya)
+import calendar_server as CA
+from datetime import datetime as _dt
+_ld = CA.LONDON
+def _ca(y, mo, d, h, mi, mh, ah):
+    return CA._status(_dt(y, mo, d, h, mi, tzinfo=_ld), _dt(y, mo, d, *mh, tzinfo=_ld), ah)
+t_c, out, err = timed(lambda: _ca(2026, 12, 9, 14, 0, (15, 52), "29-06-1448"))
+check("islamic_date before Maghrib on 9 Dec 2026: 29 Jumada al-Akhira 1448, tonight is the first night of Rajab, with a read call, method and next specials",
+      err is None and "29 Jumada al-Akhira 1448" in out and "night of 1 Rajab 1448" in out and "First night of Rajab" in out and "jilani_read(chapter=154, part=1)" in out
+      and "Umm al-Qura" in out and "moon sighting" in out and "Coming up:" in out and "gives the same date" in out, (err or out)[:300] + f" {t_c:.1f}s")
+out = _ca(2027, 1, 22, 18, 0, (16, 40), "14-08-1448")
+check("islamic_date after Maghrib on 22 Jan 2027: the Islamic day has turned to the night of 15 Sha'ban (Laylat al-Bara'a)",
+      "has already turned" in out and "night of 15 Sha'ban 1448" in out and "Laylat al-Bara'a" in out and "NOTE" not in out, out[:300])
+out = _ca(2026, 12, 9, 14, 0, (15, 52), "30-06-1448")
+check("islamic_date says out loud when Aladhan's Hijri date differs from the calculation", "NOTE: Aladhan gives 30-06-1448" in out, out[:300])
+_, _, err = timed(lambda: _ca(2026, 12, 9, 14, 0, (15, 52), "garbage"))
+check("islamic_date: an unreadable Aladhan Hijri date is a spoken error (no fallback)", err is not None and "unreadable Hijri date" in err, str(err)[:200])
+ic = getattr(CA.islamic_convert, "fn", CA.islamic_convert)
+for _q, _want in (("1 Ramadan 1447", "Wednesday 18 February 2026"), ("10 Muharram 1448", "Thursday 25 June 2026"), ("2026-12-09", "29 Jumada al-Akhira 1448"),
+                  ("1448-06-29", "Wednesday 9 December 2026"), ("9 Dhul Hijja 1448 AH", "Saturday 15 May 2027")):
+    t_q, out, err = timed(lambda: ic(_q))
+    check(f"islamic_convert {_q!r} gives {_want}", err is None and _want in out and "Umm al-Qura" in out and t_q < 3.0, (err or out)[:250] + f" {t_q:.1f}s")
+_, out, _ = timed(lambda: ic("10 Muharram 1448"))
+check("islamic_convert says Ashura is named by al-Ghunya with a read call", "Ashura" in out and "jilani_read(chapter=216, part=1)" in out, (out or "")[:300])
+for _q, _w in (("banana", "couldn't read"), ("30 Jumada al-Akhira 1448", "not a valid date"), ("1 Ramadan 1600", "only cover")):
+    _, _, err = timed(lambda: ic(_q))
+    check(f"islamic_convert {_q!r} is a spoken error", err is not None and _w in err, str(err)[:200])
+sd = getattr(CA.islamic_special_days, "fn", CA.islamic_special_days)
+t_q, out, err = timed(lambda: sd(month="Rajab"))
+check("islamic_special_days Rajab lists Laylat al-Raghaib, 15 and 27 Rajab with Gregorian dates and read calls in under 3 s",
+      err is None and "Laylat al-Raghaib" in out and "27 Rajab" in out and "mid-rajab" in out.lower() and "jilani_read(chapter=157, part=1)" in out and t_q < 3.0, (err or out)[:300] + f" {t_q:.1f}s")
+t_q, out, err = timed(lambda: sd(month="Sha'ban"))
+check("islamic_special_days Sha'ban lists the night of 15 Sha'ban", err is None and "Laylat al-Bara'a" in out and "jilani_read(chapter=164, part=2)" in out and t_q < 3.0, (err or out)[:300] + f" {t_q:.1f}s")
+t_q, out, err = timed(lambda: sd(upcoming=3))
+check("islamic_special_days upcoming 3 gives three dated entries", err is None and len([l for l in out.split("\n") if l.startswith("- ")]) == 3 and t_q < 3.0, (err or out)[:300] + f" {t_q:.1f}s")
+_, _, err = timed(lambda: sd(month="Rajab", upcoming=2))
+check("islamic_special_days: month and upcoming together is a spoken error", err is not None and "not both" in err, str(err)[:200])
+for _c, _p, _w in ((154, 1, "أول ليلة من رجب"), (164, 2, "ينزل الله تعالى في ليلة النصف"), (198, 1, "من صام يوم عرفة"), (216, 1, "من صام يوما من المحرم")):
+    _, out, err = timed(lambda: SC._read_impl("jilani", _c, _p))
+    check(f"al-Ghunya citation chapter {_c} part {_p} reads and contains the cited words", err is None and _w in out, (err or out)[:200])
+# (the live islamic_date call, with Aladhan's real Maghrib, is covered by tools/smoke.txt because the network is stubbed here)
 _nb = FB.FastBook("mohammedtj/no-such-book-dataset", "test book", {"t": "SELECT * FROM {src}"})
 FB.BOOKS.remove(_nb)
 _, _, err = timed(lambda: _nb.q("SELECT count(*) FROM t"))
