@@ -167,3 +167,6 @@ stackchan|islamic_convert|{"date":"1 Ramadan 1447","_expect":"18 February 2026"}
 stackchan|islamic_convert|{"date":"2026-12-09","_expect":"29 Jumada al-Akhira 1448"}
 stackchan|islamic_special_days|{"month":"Rajab","_expect":"Laylat al-Raghaib"}
 stackchan|islamic_special_days|{"upcoming":3}
+stackchan|vault7_search|{"query":"weeping angel","limit":3}
+stackchan|vault7_read|{"doc_id":"yz-page_12353643","part":0}
+stackchan|vault7_read|{"doc_id":"yz-page_12353643","part":1}

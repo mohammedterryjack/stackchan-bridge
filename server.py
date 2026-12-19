@@ -36,6 +36,7 @@ import tabari_server  # noqa: F401
 import calendar_server  # noqa: F401
 import snowden_server  # noqa: F401
 import cia_files_server  # noqa: F401
+import vault7_server  # noqa: F401
 import epstein_server  # noqa: F401
 import youtube_video_server  # noqa: F401
 import recipes_server  # noqa: F401

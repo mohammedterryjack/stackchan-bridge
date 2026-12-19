@@ -90,6 +90,9 @@ SPECS = {
     "tabari-history": dict(order="id", meta="id, doc_id, volume, volume_title, translator, period, section, section_title, part, parts, source_url", text=["text"],
                            fields={"lt": ("lower(volume_title || ' ' || section_title || ' ' || text)", "ascii")},
                            derived={"dl": "len(string_split(text, ' '))", "len_text": "length(text)"}),
+    "vault7-archive": dict(order="id", meta="id, doc_id, release, space, title, doc_type, part, parts, source_url", text=["text"],
+                           fields={"lt": ("lower(release || ' ' || space || ' ' || title || ' ' || text)", "ascii")},
+                           derived={"dl": "len(string_split(text, ' '))", "len_text": "length(text)"}),
     # zine_search answers the first sections that match, so its rows keep the source's order
     "hacker-zines": dict(order="file_row_number", meta="id, zine, issue, article, title, author, chunk_idx, source_url",
                          text=["text"], fields={"lt": ("lower(text)", "alnum")}, derived={"len_text": "length(text)"}),
