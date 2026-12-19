@@ -876,6 +876,15 @@ t_q, out, err = timed(lambda: FW.book.search("judge", 1))
 check("fawakih_search 'judge' puts the chapter on judgements and testimony first", err is None and "الأقضية والشهادات" in out and t_q < 4.5, (err or out)[:300] + f" {t_q:.1f}s")
 _, _, err = timed(lambda: FW.book.search("zzzz qqqq", 3))
 check("fawakih_search: words with no Arabic mapping are a spoken error", err is not None and "Arabic" in err, str(err)[:200])
+import tabari_server as TB
+t_q, out, err = timed(lambda: TB._contents_impl())
+check("tabari_contents lists all 39 volumes in under 3 s", err is None and "39 volumes" in out and "39. Biographies" in out and t_q < 3.0, (err or out)[:300] + f" {t_q:.1f}s")
+t_q, out, err = timed(lambda: TB._search_impl("Karbala Husayn Yazid", limit=2))
+check("tabari_search finds Vol. 19 Karbala passages in under 4.5 s", err is None and "Vol. 19" in out and "tabari_read(doc_id='" in out and t_q < 4.5, (err or out)[:300] + f" {t_q:.1f}s")
+t_q, out, err = timed(lambda: TB._read_impl("19.3", part=1, mark=False))
+check("tabari_read returns passage text, part count and next call in under 3 s", err is None and "Part 1/" in out and "Next: " in out and "al-Husayn" in out and t_q < 3.0, (err or out)[:300] + f" {t_q:.1f}s")
+_, _, err = timed(lambda: TB._read_impl("99.1", part=1, mark=False))
+check("tabari_read: out-of-range volume is a spoken error", err is not None and "1 to 39" in err, str(err)[:200])
 # Islamic calendar: Umm al-Qura (hijridate) + special days named in al-Ghunya (mohammedtj/islamic-calendar-ghunya)
 import calendar_server as CA
 from datetime import datetime as _dt

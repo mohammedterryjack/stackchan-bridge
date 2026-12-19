@@ -159,6 +159,9 @@ stackchan|khalil_search|{"query":"zakat on gold","limit":2}
 stackchan|fawakih_contents|{"query":"zakat"}
 stackchan|fawakih_read|{"doc_id":"10"}
 stackchan|fawakih_search|{"query":"wudu","limit":2}
+stackchan|tabari_contents|{"volume":19}
+stackchan|tabari_read|{"doc_id":"19.3","part":1}
+stackchan|tabari_search|{"query":"Karbala Husayn Yazid","limit":2}
 stackchan|islamic_date|{}
 stackchan|islamic_convert|{"date":"1 Ramadan 1447","_expect":"18 February 2026"}
 stackchan|islamic_convert|{"date":"2026-12-09","_expect":"29 Jumada al-Akhira 1448"}
